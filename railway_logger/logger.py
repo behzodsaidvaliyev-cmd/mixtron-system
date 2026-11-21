@@ -160,6 +160,14 @@ def get_conn():
     conn.execute("CREATE TABLE IF NOT EXISTS telegram_jurnal ("
                  "id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, tur TEXT, matn TEXT, natija TEXT)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tg_jurnal_ts ON telegram_jurnal (ts)")
+    # Solyarka bochkasi datchigi (esp32_solyarka). Drobilka jadvallaridan
+    # ALOHIDA: readings ga tushsa jimlik nazorati, hisobotlar va kanal uni
+    # zavod deb o'ylab qolardi. Bir (qurilma, vaqt) ikki marta yozilmaydi -
+    # qurilma navbatni QoS 1 bilan yuboradi va takror kelishi mumkin.
+    conn.execute("CREATE TABLE IF NOT EXISTS solyarka ("
+                 "id INTEGER PRIMARY KEY AUTOINCREMENT, device TEXT, ts INTEGER, "
+                 "masofa REAL, yaxshi INTEGER, jami INTEGER, received_ts INTEGER, "
+                 "UNIQUE (device, ts))")
     conn.commit()
 
     # eski yozuvlarda received_ts bo'sh qolgan - received_at matnidan orqaga qarab to'ldiramiz
@@ -440,6 +448,97 @@ def on_message(client, userdata, msg):
         except Exception as e:
             print("[EVENT] parse/save error:", e, "line:", line)
 
+    elif line.startswith("LEVEL|"):
+        solyarka_saqla(conn, device, line)
+
+
+# --- Solyarka bochkasi ---
+# Qurilma faqat MASOFANI (sensordan suyuqlik yuzasigacha, sm) yuboradi.
+# Litr shu yerda hisoblanadi - bochka o'lchami o'zgarsa yoki aniqlansa,
+# proshivkaga tegmasdan Railway o'zgaruvchisini almashtirish kifoya.
+SOLYARKA_SENSOR_SM = float(os.environ.get("SOLYARKA_SENSOR_SM", "200"))   # sensordan bochka tubigacha
+SOLYARKA_LITR_SM = float(os.environ.get("SOLYARKA_LITR_SM", "28.65"))     # 1 sm sath = shuncha litr
+SOLYARKA_SIGIM = float(os.environ.get("SOLYARKA_SIGIM", "5730"))          # to'liq bochka, litr
+SOLYARKA_QADAM_L = 10        # saytda shu qadamga yaxlitlanadi - har daqiqa "sakramasin"
+SOLYARKA_OYNA_S = 300        # oxirgi shuncha vaqt o'lchovlari medianasi ko'rsatiladi
+SOLYARKA_JIM_S = 900         # shuncha vaqt o'lchov kelmasa - "aloqa yo'q"
+
+
+def solyarka_saqla(conn, device, line):
+    """LEVEL|unix_ts|masofa_sm|yaxshi/jami  (masofa -1 = datchik javob bermadi)."""
+    try:
+        parts = line.split("|")
+        ts = int(parts[1])
+        masofa = float(parts[2])
+        yaxshi, jami = (int(x) for x in parts[3].split("/"))
+        hozir = int(time.time())
+        if ts <= 0 or ts > hozir + 86400 or ts < 1700000000:
+            ts = hozir           # qurilmada vaqt yo'q yoki ishonchsiz - server vaqti
+        with db_lock:
+            conn.execute(
+                "INSERT OR IGNORE INTO solyarka (device, ts, masofa, yaxshi, jami, received_ts) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (device, ts, masofa if masofa > 0 else None, yaxshi, jami, hozir),
+            )
+            conn.commit()
+    except Exception as e:
+        print("[SOLYARKA] parse/save error:", e, "line:", line)
+
+
+def _median(qiymatlar):
+    s = sorted(qiymatlar)
+    n = len(s)
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
+
+
+def solyarka_litr(masofa):
+    """Masofadan (sm) litr va foiz. Bochka tik silindr: 1 sm sath doim bir xil hajm."""
+    sath = max(0.0, min(SOLYARKA_SENSOR_SM - masofa, SOLYARKA_SIGIM / SOLYARKA_LITR_SM))
+    litr = sath * SOLYARKA_LITR_SM
+    litr = int(round(litr / SOLYARKA_QADAM_L) * SOLYARKA_QADAM_L)
+    return sath, litr
+
+
+def solyarka_json(conn, device, soat=24, hozir=None):
+    hozir = int(time.time()) if hozir is None else hozir
+    with db_lock:
+        oxirgi = conn.execute(
+            "SELECT ts, received_ts, masofa, yaxshi, jami FROM solyarka WHERE device = ? "
+            "ORDER BY ts DESC LIMIT 1", (device,)).fetchone()
+        rows = conn.execute(
+            "SELECT ts, masofa FROM solyarka WHERE device = ? AND ts >= ? AND masofa IS NOT NULL "
+            "ORDER BY ts", (device, hozir - soat * 3600)).fetchall()
+    natija = {
+        "qurilma": device, "sigim": SOLYARKA_SIGIM, "sensor_sm": SOLYARKA_SENSOR_SM,
+        "litr_sm": SOLYARKA_LITR_SM, "litr": None, "foiz": None, "sath_sm": None,
+        "masofa_sm": None, "oxirgi_vaqt": None, "daqiqa_oldin": None,
+        "aloqa": False, "datchik_ok": False, "tarix": [],
+    }
+    if not oxirgi:
+        return natija
+    natija["oxirgi_vaqt"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(oxirgi[1] + UZ_OFFSET))
+    natija["daqiqa_oldin"] = max(0, (hozir - oxirgi[1]) // 60)
+    natija["aloqa"] = hozir - oxirgi[1] < SOLYARKA_JIM_S
+    natija["datchik_ok"] = oxirgi[2] is not None
+    # Ko'rsatiladigan qiymat: oxirgi o'lchov atrofidagi 5 daqiqa medianasi.
+    # Bitta-ikkita noto'g'ri daqiqa (devordan aks-sado) natijani o'zgartirmaydi.
+    oyna = [m for t, m in rows if t > oxirgi[0] - SOLYARKA_OYNA_S]
+    if oyna:
+        masofa = _median(oyna)
+        sath, litr = solyarka_litr(masofa)
+        natija.update(masofa_sm=round(masofa, 1), sath_sm=round(sath, 1), litr=litr,
+                      foiz=round(litr / SOLYARKA_SIGIM * 100) if SOLYARKA_SIGIM else None)
+    # Grafik: 10 daqiqalik bo'laklar medianasi
+    bolak = {}
+    for t, m in rows:
+        bolak.setdefault(t // 600 * 600, []).append(m)
+    natija["tarix"] = [
+        {"vaqt": time.strftime("%Y-%m-%d %H:%M", time.gmtime(k + UZ_OFFSET)),
+         "litr": solyarka_litr(_median(v))[1]}
+        for k, v in sorted(bolak.items())
+    ]
+    return natija
+
 
 def local_midnight_utc_ts(date_str):
     """'YYYY-MM-DD' (mahalliy sana) ni o'sha kunning mahalliy 00:00'i uchun Unix (UTC) vaqtiga aylantiradi."""
@@ -571,10 +670,12 @@ EVENTS_TABLE_STYLE = """
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send_json(self, obj):
+    def _send_json(self, obj, cors=False):
         body = json.dumps(obj).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        if cors:
+            self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -848,6 +949,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(png)))
             self.end_headers()
             self.wfile.write(png)
+
+        elif parsed.path == "/solyarka":
+            # Saytning Solyarka sahifasi brauzerdan to'g'ridan so'raydi (CORS).
+            try:
+                soat = min(168, max(1, int(params.get("soat", ["24"])[0])))
+            except ValueError:
+                soat = 24
+            qurilma = params.get("qurilma", ["solyarka1"])[0]
+            self._send_json(solyarka_json(conn, qurilma, soat), cors=True)
 
         elif parsed.path == "/holat":
             zavodlar = jimlik_holati(conn)

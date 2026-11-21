@@ -43,7 +43,11 @@ def main():
     # himoya mantig'i bor, shuning uchun bu skript unga TEGMAYDI.
     print("yo'llovchi: device_main.py (o'zgarmaydi)")
 
-    for z in ("zavod1", "zavod2", "zavod3"):
+    # Nom berilsa faqat o'sha qurilma yig'iladi: "python build_all.py solyarka".
+    # Bu muhim - zavod app.mpy fayli o'zgarsa (boshqa mpy-cross versiyasi ham
+    # baytlarni o'zgartiradi) push'dan keyin uchala zavod OTA bilan yangilanadi.
+    targets = sys.argv[1:] or ("zavod1", "zavod2", "zavod3")
+    for z in targets:
         print(z + ":")
         build_one(z)
     return 0
