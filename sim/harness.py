@@ -35,6 +35,8 @@ class World:
         self.mono = 0.0
         self.wifi_up = True
         self.wifi_can_connect = True
+        self.wifi_ssids_ok = None     # None - har qanday tarmoq; aks holda faqat shu SSID'lar
+        self.wifi_tried = []          # qaysi SSID'larga urinildi
         self.ntp_works = True
         self.ntp_bad = False          # NTP 2036 aylanishi: 136 yil xato vaqt
         self.broker = "ok"            # ok | down | hang
@@ -214,7 +216,8 @@ class FakeWLAN:
 
     def connect(self, ssid, pwd):
         W.wifi_connects += 1
-        if W.wifi_can_connect:
+        W.wifi_tried.append(ssid)
+        if W.wifi_can_connect and (W.wifi_ssids_ok is None or ssid in W.wifi_ssids_ok):
             W.advance(1.5)
             W.wifi_up = True
         else:

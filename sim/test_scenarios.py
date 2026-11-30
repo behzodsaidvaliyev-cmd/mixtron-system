@@ -591,6 +591,65 @@ def run_all():
         got = open("motohours.txt").read().strip()
         check(buyruq + " -> " + kutilgan, got.startswith(kutilgan), got)
 
+    print("\n=== 26. ADD_WIFI: router almashtirilsa zaxira tarmoqqa o'tadi ===")
+    W.__init__()
+    new_device(tmp, wifi_ssid="EskiRouter")
+    for f in ("wifi_extra.json", "events_queue.txt"):
+        if os.path.exists(f):
+            os.remove(f)
+    W.pzem_current = 0.0
+    # 1) Qurilma eski routerda ishlab turibdi, ADD_WIFI keladi
+    sys.modules.pop("main", None)
+    W.mono = 0.0
+    W.wdt_last_feed = 0.0
+    W.budget = 150                       # navbat har 60 s da yuboriladi
+    m = importlib.import_module("main")
+    m.WSMQTTClient = m.MQTTClient
+    topic = m.MQTT_COMMAND_TOPIC
+    m.mqtt_message_callback(topic.encode() if isinstance(topic, str) else topic,
+                            b"ADD_WIFI|YangiRouter|sinov-parol|x")
+    try:
+        m.main()
+    except SimEnd:
+        pass
+    finally:
+        W.budget = None
+    import json as _json
+    extra = _json.load(open("wifi_extra.json"))
+    check("zaxira tarmoq saqlandi (parolda | bo'lsa ham)", extra == [["YangiRouter", "sinov-parol|x"]], str(extra))
+    check("asosiy tarmoq o'zgarmadi", _json.load(open("wifi_config.json"))["ssid"] == "EskiRouter")
+    ev = event_lines()
+    check("tasdiq voqeasi serverga ketdi (parolsiz)",
+          any("WIFI_ADD" in x and "ssid=YangiRouter" in x for x in ev) and not any("sinov-parol" in x for x in ev),
+          str([x for x in ev if "WIFI" in x][:2]))
+    # 2) Ertasi kuni: eski router yo'q, faqat yangisi bor - qayta yoqilish
+    W.wifi_up = False
+    W.wifi_ssids_ok = {"YangiRouter"}
+    W.wifi_tried = []
+    W.published = []
+    out = boot(300)
+    check("eski routerdan keyin yangisiga ulandi", W.wifi_up and "YangiRouter" in W.wifi_tried,
+          str(W.wifi_tried[:4]))
+    check("ma'lumot yana ketyapti", len(data_lines()) > 20, "{} ta".format(len(data_lines())))
+    check("WDT/qayta yuklanish yo'q", out == "tugadi", out)
+    # 3) Ish paytida router almashsa (qayta yoqilmasdan)
+    W.wifi_ssids_ok = {"EskiRouter"}
+    W.wifi_up = True
+    W.wifi_tried = []
+    asl_advance = W.advance
+    def _router_almashdi(sec):
+        asl_advance(sec)
+        if W.mono >= 100 and W.wifi_ssids_ok == {"EskiRouter"}:
+            W.wifi_ssids_ok = {"YangiRouter"}
+            W.wifi_up = False
+    W.advance = _router_almashdi
+    try:
+        out = boot(600)
+    finally:
+        del W.advance
+    check("ish paytida router almashsa yangisiga o'tdi", W.wifi_up and W.wifi_tried[-1:] == ["YangiRouter"],
+          str(W.wifi_tried[:5]))
+
     print("\n" + "=" * 62)
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     total = len(RESULTS)

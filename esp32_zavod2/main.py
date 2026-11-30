@@ -30,6 +30,11 @@ except ImportError:
 DEVICE = "zavod2"
 
 WIFI_CONFIG_FILE = "wifi_config.json"
+# Zaxira tarmoqlar: [[ssid, parol], ...]. Asosiy tarmoqqa ulanib bo'lmasa
+# navbat bilan sinab ko'riladi. MQTT orqali ADD_WIFI bilan qo'shiladi - router
+# almashtirilishidan OLDIN yuborib qo'yilsa, qurilma yangisiga o'zi o'tadi.
+WIFI_EXTRA_FILE = "wifi_extra.json"
+WIFI_EXTRA_MAX = 5
 MQTT_CONFIG_FILE = "mqtt_config.json"   # faqat qurilmada, GitHub'ga hech qachon ketmaydi
 MOTOHOURS_FILE = "motohours.txt"
 MOTOHOURS_BAK_FILE = "motohours.bak"    # ikkinchi nusxa - biri buzilsa yo'qolmasin
@@ -253,6 +258,39 @@ def load_wifi_config():
     with open(WIFI_CONFIG_FILE) as f:
         cfg = ujson.load(f)
     return cfg["ssid"].strip(), cfg["password"].strip()
+
+
+def load_wifi_candidates():
+    """[(ssid, parol), ...] - avval asosiy, keyin zaxiralar (takrorsiz)."""
+    royxat = []
+    try:
+        royxat.append(load_wifi_config())
+    except Exception as e:
+        print("[WIFI] wifi_config.json o'qilmadi:", e)
+    try:
+        with open(WIFI_EXTRA_FILE) as f:
+            for ssid, password in ujson.load(f):
+                if ssid and all(ssid != s for s, _ in royxat):
+                    royxat.append((ssid.strip(), password.strip()))
+    except Exception:
+        pass
+    return royxat
+
+
+def add_wifi_extra(ssid, password):
+    """Zaxira tarmoq qo'shadi yoki parolini yangilaydi. Asosiy tarmoq o'zgarmaydi."""
+    ssid = ssid.strip()
+    if not ssid:
+        raise ValueError("ssid bo'sh")
+    try:
+        with open(WIFI_EXTRA_FILE) as f:
+            royxat = [list(x) for x in ujson.load(f)]
+    except Exception:
+        royxat = []
+    royxat = [x for x in royxat if x[0] != ssid]
+    royxat.insert(0, [ssid, password])
+    _atomic_write(WIFI_EXTRA_FILE, ujson.dumps(royxat[:WIFI_EXTRA_MAX]))
+    print("[WIFI] zaxira tarmoq saqlandi:", ssid, "- jami", min(len(royxat), WIFI_EXTRA_MAX))
 
 
 def set_wifi(ssid, password):
@@ -514,7 +552,12 @@ def wifi_begin():
     if wlan.isconnected():
         _wifi_pending = False
         return True
-    ssid, password = load_wifi_config()
+    tarmoqlar = load_wifi_candidates()
+    if not tarmoqlar:
+        return False
+    # Har muvaffaqiyatsiz urinishdan keyin navbatdagi tarmoq: asosiysi
+    # ishlamasa ~30 s da zaxirasiga o'tiladi.
+    ssid, password = tarmoqlar[_wifi_fails % len(tarmoqlar)]
     if _wifi_fails and _wifi_fails % WIFI_RADIO_RESET_AFTER_FAILS == 0:
         print("[WIFI] {} marta ulanmadi - Wi-Fi moduli o'chirib-yoqilmoqda".format(_wifi_fails))
         try:
@@ -962,6 +1005,14 @@ def mqtt_message_callback(topic, msg):
             print("[THRESHOLD] xato:", e)
     elif cmd.startswith("SET_MOTOSOAT|"):
         _motosoat_buyrugi(cmd.split("|", 1)[1])
+    elif cmd.startswith("ADD_WIFI|"):
+        try:
+            _, ssid, password = cmd.split("|", 2)
+            add_wifi_extra(ssid, password)
+            # Tasdiq serverga (voqealar ro'yxatida ko'rinadi) - parolsiz
+            queue_event("WIFI_ADD", load_motosec(), "ssid=" + ssid.strip())
+        except Exception as e:
+            print("[WIFI] ADD_WIFI xato:", e)
 
 
 # ---------------------------------------------------------------------------
@@ -1533,6 +1584,14 @@ def check_serial_commands():
 
     elif line.startswith("SET_MOTOSOAT|"):
         _motosoat_buyrugi(line.split("|", 1)[1])
+
+    elif line.startswith("ADD_WIFI|"):
+        try:
+            _, ssid, password = line.split("|", 2)
+            add_wifi_extra(ssid, password)
+            print("WIFI_ADD_OK")
+        except Exception as e:
+            print("WIFI_ADD_ERROR|" + str(e))
 
     elif line == "REBOOT":
         print("REBOOTING")
