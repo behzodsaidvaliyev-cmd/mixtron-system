@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import time
 import json
+import math
 import calendar
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -168,6 +169,16 @@ def get_conn():
                  "id INTEGER PRIMARY KEY AUTOINCREMENT, device TEXT, ts INTEGER, "
                  "masofa REAL, yaxshi INTEGER, jami INTEGER, received_ts INTEGER, "
                  "UNIQUE (device, ts))")
+    # Bochka o'lchamlari qurilmaning o'zidan (telefon sahifasida PIN bilan
+    # o'zgartiriladi). Kelmagan bo'lsa SOLYARKA_* o'zgaruvchilari ishlatiladi.
+    conn.execute("CREATE TABLE IF NOT EXISTS solyarka_sozlama ("
+                 "device TEXT PRIMARY KEY, sensor_sm REAL, litr_sm REAL, sigim REAL, ts INTEGER)")
+    # Yotiq silindr bochka (zavod 3): shakl/diametr/uzunlik. Eski jadvalga ustun qo'shiladi.
+    for _ustun, _tur in (("shakl", "TEXT"), ("diametr_sm", "REAL"), ("uzunlik_sm", "REAL")):
+        try:
+            conn.execute("ALTER TABLE solyarka_sozlama ADD COLUMN %s %s" % (_ustun, _tur))
+        except sqlite3.OperationalError:
+            pass            # ustun allaqachon bor
     conn.commit()
 
     # eski yozuvlarda received_ts bo'sh qolgan - received_at matnidan orqaga qarab to'ldiramiz
@@ -451,6 +462,9 @@ def on_message(client, userdata, msg):
     elif line.startswith("LEVEL|"):
         solyarka_saqla(conn, device, line)
 
+    elif line.startswith("CFG|"):
+        solyarka_sozlama_saqla(conn, device, line)
+
 
 # --- Solyarka bochkasi ---
 # Qurilma faqat MASOFANI (sensordan suyuqlik yuzasigacha, sm) yuboradi.
@@ -485,16 +499,68 @@ def solyarka_saqla(conn, device, line):
         print("[SOLYARKA] parse/save error:", e, "line:", line)
 
 
+def solyarka_sozlama_saqla(conn, device, line):
+    """CFG|sensor_sm|litr_sm|sigim[|yotiq|diametr_sm|uzunlik_sm] - qurilmadagi bochka o'lchamlari."""
+    try:
+        parts = line.split("|")
+        sensor, lpcm, sigim = float(parts[1]), float(parts[2]), float(parts[3])
+        if not (30 <= sensor <= 450 and 1 <= lpcm <= 500 and 10 <= sigim <= 100000):
+            raise ValueError("chegaradan tashqari")
+        shakl, diametr, uzunlik = None, None, None
+        if len(parts) >= 7 and parts[4] == "yotiq":
+            shakl, diametr, uzunlik = "yotiq", float(parts[5]), float(parts[6])
+            if not (30 <= diametr <= 450 and 30 <= uzunlik <= 2000):
+                raise ValueError("yotiq o'lcham chegaradan tashqari")
+        with db_lock:
+            conn.execute(
+                "INSERT INTO solyarka_sozlama (device, sensor_sm, litr_sm, sigim, ts, shakl, diametr_sm, uzunlik_sm) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(device) DO UPDATE SET sensor_sm=excluded.sensor_sm, litr_sm=excluded.litr_sm, "
+                "sigim=excluded.sigim, ts=excluded.ts, shakl=excluded.shakl, "
+                "diametr_sm=excluded.diametr_sm, uzunlik_sm=excluded.uzunlik_sm",
+                (device, sensor, lpcm, sigim, int(time.time()), shakl, diametr, uzunlik))
+            conn.commit()
+    except Exception as e:
+        print("[SOLYARKA] CFG xato:", e, "line:", line)
+
+
+def solyarka_olcham(conn, device):
+    """(sensor_sm, litr_sm, sigim, manba, shakl, diametr_sm, uzunlik_sm)."""
+    with db_lock:
+        r = conn.execute("SELECT sensor_sm, litr_sm, sigim, shakl, diametr_sm, uzunlik_sm "
+                         "FROM solyarka_sozlama WHERE device = ?", (device,)).fetchone()
+    if r:
+        return r[0], r[1], r[2], "qurilma", r[3] or "tik", r[4], r[5]
+    return SOLYARKA_SENSOR_SM, SOLYARKA_LITR_SM, SOLYARKA_SIGIM, "railway", "tik", None, None
+
+
 def _median(qiymatlar):
     s = sorted(qiymatlar)
     n = len(s)
     return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
 
 
-def solyarka_litr(masofa):
-    """Masofadan (sm) litr va foiz. Bochka tik silindr: 1 sm sath doim bir xil hajm."""
-    sath = max(0.0, min(SOLYARKA_SENSOR_SM - masofa, SOLYARKA_SIGIM / SOLYARKA_LITR_SM))
-    litr = sath * SOLYARKA_LITR_SM
+def yotiq_hajm_l(D, L, h):
+    """Yotiq silindr: D diametr, L uzunlik, h suyuqlik balandligi (sm) -> litr."""
+    r = D / 2.0
+    if h <= 0:
+        return 0.0
+    h = min(h, D)
+    seg = r * r * math.acos((r - h) / r) - (r - h) * math.sqrt(max(0.0, 2 * r * h - h * h))
+    return seg * L / 1000.0
+
+
+def solyarka_litr(masofa, olcham=None):
+    """Masofadan (sm) sath va litr. Tik bochkada 1 sm sath doim bir xil hajm;
+    yotiq bochkada (shakl="yotiq") hajm yotiq silindr formulasi bilan hisoblanadi."""
+    o = olcham or (SOLYARKA_SENSOR_SM, SOLYARKA_LITR_SM, SOLYARKA_SIGIM)
+    sensor, lpcm, sigim = o[:3]
+    if len(o) >= 7 and o[4] == "yotiq" and o[5] and o[6]:
+        sath = max(0.0, min(sensor - masofa, o[5]))
+        litr = yotiq_hajm_l(o[5], o[6], sath)
+    else:
+        sath = max(0.0, min(sensor - masofa, sigim / lpcm))
+        litr = sath * lpcm
     litr = int(round(litr / SOLYARKA_QADAM_L) * SOLYARKA_QADAM_L)
     return sath, litr
 
@@ -508,9 +574,10 @@ def solyarka_json(conn, device, soat=24, hozir=None):
         rows = conn.execute(
             "SELECT ts, masofa FROM solyarka WHERE device = ? AND ts >= ? AND masofa IS NOT NULL "
             "ORDER BY ts", (device, hozir - soat * 3600)).fetchall()
+    olcham = solyarka_olcham(conn, device)
     natija = {
-        "qurilma": device, "sigim": SOLYARKA_SIGIM, "sensor_sm": SOLYARKA_SENSOR_SM,
-        "litr_sm": SOLYARKA_LITR_SM, "litr": None, "foiz": None, "sath_sm": None,
+        "qurilma": device, "sigim": olcham[2], "sensor_sm": olcham[0],
+        "litr_sm": olcham[1], "olcham_manba": olcham[3], "shakl": olcham[4], "litr": None, "foiz": None, "sath_sm": None,
         "masofa_sm": None, "oxirgi_vaqt": None, "daqiqa_oldin": None,
         "aloqa": False, "datchik_ok": False, "tarix": [],
     }
@@ -525,16 +592,16 @@ def solyarka_json(conn, device, soat=24, hozir=None):
     oyna = [m for t, m in rows if t > oxirgi[0] - SOLYARKA_OYNA_S]
     if oyna:
         masofa = _median(oyna)
-        sath, litr = solyarka_litr(masofa)
+        sath, litr = solyarka_litr(masofa, olcham)
         natija.update(masofa_sm=round(masofa, 1), sath_sm=round(sath, 1), litr=litr,
-                      foiz=round(litr / SOLYARKA_SIGIM * 100) if SOLYARKA_SIGIM else None)
+                      foiz=round(litr / olcham[2] * 100) if olcham[2] else None)
     # Grafik: 10 daqiqalik bo'laklar medianasi
     bolak = {}
     for t, m in rows:
         bolak.setdefault(t // 600 * 600, []).append(m)
     natija["tarix"] = [
         {"vaqt": time.strftime("%Y-%m-%d %H:%M", time.gmtime(k + UZ_OFFSET)),
-         "litr": solyarka_litr(_median(v))[1]}
+         "litr": solyarka_litr(_median(v), olcham)[1]}
         for k, v in sorted(bolak.items())
     ]
     return natija
