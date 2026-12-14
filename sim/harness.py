@@ -45,6 +45,9 @@ class World:
         self.connect_attempts = []    # qaysi brokerga ulanishga urinildi
         self.connected_hosts = []     # qaysi brokerga ulandi
         self.pzem = "ok"              # ok | dead
+        self.lamp_on = False          # GPIO27 (chiroq moduli): True -> pin 0 (faol past)
+        self.lamp_noise = False       # True -> har 4-o'qishda pin teskari (shovqin)
+        self.lamp_reads = 0
         self.pzem_current = 9.0
         self.pzem_voltage = 220.0
 
@@ -172,6 +175,7 @@ class FakeWDT:
 class FakePin:
     OUT = 3
     IN = 1
+    PULL_UP = 2
 
     def __init__(self, pin, mode=None, *a, **kw):
         self.pin = pin
@@ -179,6 +183,12 @@ class FakePin:
 
     def value(self, v=None):
         if v is None:
+            if self.pin == 27:             # chiroq moduli OUT
+                W.lamp_reads += 1
+                val = 0 if W.lamp_on else 1
+                if W.lamp_noise and W.lamp_reads % 4 == 0:
+                    val = 1 - val
+                return val
             return self._v
         self._v = v
         W.led_writes += 1

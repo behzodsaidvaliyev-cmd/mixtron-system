@@ -94,8 +94,20 @@ MIN_VALID_TIME_S = 1785000000   # ~2026-07: bundan oldingi vaqt = xato
 MAX_VALID_TIME_S = 2082758400   # 2036-01-01: NTP aylanishi 2036-02-07 da
                                 # bo'ladi, shuning uchun chegara undan OLDIN
 
+# --- CHIROQ REJIMI (2026-12) ---
+# Zavod2 da PZEM yo'q. Soat "Конус 1" chirog'i yonganda sanaladi: chiroq 220V
+# optron moduliga (HIGH-VOLTAGE, PC817) ulangan, modul OUT -> GPIO27.
+# Chiroq yonsa OUT = 0 (faol past), o'chiq bo'lsa OUT = 1 (47K tortadi).
+# False qilinsa eski PZEM rejimi (tok > chegara) ishlaydi.
+LAMP_MODE = True
+LAMP_PIN = 27
+LAMP_ACTIVE_LOW = True
+LAMP_SAMPLES = 20               # bitta o'lchashda nechta namuna
+LAMP_SAMPLE_GAP_MS = 5          # namunalar oralig'i (jami ~100 ms)
+LAMP_MIN_ACTIVE = 10            # shundan kam "faol" namuna bo'lsa - o'chiq (shovqinga chidamli)
+
 PZEM_SLAVE_ADDR = 0xF8
-PZEM_DEBUG = False              # True qilinsa xom baytlarni chop etadi (nosozlik izlashda)
+PZEM_DEBUG = False             # True qilinsa xom baytlarni chop etadi (nosozlik izlashda)
 PZEM_REINIT_AFTER_FAILS = 15    # ~30 soniya javobsizlikdan keyin UART qayta ishga tushadi
 
 SOCKET_TIMEOUT_S = 15           # HECH QANDAY tarmoq amali bundan uzoq kutmaydi
@@ -690,6 +702,28 @@ def scan_wifi():
 
 uart = UART(2, baudrate=9600, tx=Pin(17), rx=Pin(16), bits=8, parity=None, stop=1, timeout=200)
 pzem_fail_count = 0
+
+_lamp_pin = None
+if LAMP_MODE:
+    try:
+        _lamp_pin = Pin(LAMP_PIN, Pin.IN, Pin.PULL_UP)
+    except Exception as e:
+        print("[LAMP] pinni sozlab bo'lmadi:", e)
+
+
+def lamp_is_on():
+    """Chiroq yonib turibdimi. ~100 ms davomida bir necha namuna olib, ko'pchilik
+    ovoz bilan hal qiladi - bitta tasodifiy shovqin soatni buzmasin.
+    Pin sozlanmagan bo'lsa False (soat sanalmaydi)."""
+    if _lamp_pin is None:
+        return False
+    active = 0
+    for _ in range(LAMP_SAMPLES):
+        v = _lamp_pin.value()
+        if (v == 0) == LAMP_ACTIVE_LOW:
+            active += 1
+        time.sleep_ms(LAMP_SAMPLE_GAP_MS)
+    return active >= LAMP_MIN_ACTIVE
 
 
 def reinit_uart():
@@ -1802,9 +1836,19 @@ def main():
             else:
                 dt_s = dt_raw
 
-            reading = pzem_read()
+            if LAMP_MODE:
+                # Chiroq rejimi: PZEM yo'q, holat GPIO27 dan. Maydonlar (volt, amp,
+                # watt...) logger formatini saqlash uchun nol bilan to'ldiriladi.
+                status = "ON" if lamp_is_on() else "OFF"
+                if status == "ON":
+                    motosec += dt_s
+                data_line = "DATA|{}|0.0|0.000|0.0|{}|0|0.0|0.00".format(status, hours_text(motosec))
+            else:
+                reading = pzem_read()
 
-            if reading is None:
+            if LAMP_MODE:
+                pass
+            elif reading is None:
                 pzem_fail_count += 1
                 # Uzoq javobsizlik NORMAL (tunda svet o'chganda) - reboot QILINMAYDI,
                 # faqat UART davriy tozalanadi.
