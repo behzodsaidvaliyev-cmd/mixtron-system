@@ -1,0 +1,66 @@
+<!doctype html><html lang=uz><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name=color-scheme content="light dark"><title>Solyarka</title><style>
+:root{--bg:#F2F2F7;--card:#FFF;--lab:#000;--sec:#6C6C70;--line:#C6C6C8;--fuel:#E3A008;--fuel2:#B97C00;--ok:#248A3D;--bad:#D70015;--acc:#0066CC}
+@media(prefers-color-scheme:dark){:root{--bg:#000;--card:#1C1C1E;--lab:#FFF;--sec:#AEAEB2;--line:#38383A;--fuel:#FFB224;--fuel2:#D98E00;--ok:#30D158;--bad:#FF453A;--acc:#0A84FF}}
+html{font:-apple-system-body;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--lab);font-family:-apple-system,system-ui,sans-serif}
+main{max-width:30rem;margin:auto;padding:max(1rem,env(safe-area-inset-top)) 1rem 2rem}
+h1{font-size:1.75rem;margin:.25rem 0 .75rem;letter-spacing:-.01em}
+.st{display:inline-flex;align-items:center;gap:.45rem;font-size:.88rem;font-weight:600;color:var(--sec)}
+.dot{width:.6rem;height:.6rem;border-radius:50%;background:var(--sec)}
+.card{background:var(--card);border-radius:1.1rem;padding:1.25rem}
+.hero{text-align:center;margin-top:.75rem}
+svg{width:min(62vw,15rem);height:auto;display:block;margin:.25rem auto 0}
+#fl{transition:y .6s ease,height .6s ease}
+@media(prefers-reduced-motion:reduce){#fl{transition:none}}
+.num{font-size:3.4rem;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums;line-height:1.05;margin-top:.5rem}
+.num small{font-size:1.25rem;font-weight:500;color:var(--sec);margin-left:.2rem}
+.cap{color:var(--sec);font-size:.94rem}
+.facts{display:grid;grid-template-columns:repeat(3,1fr);margin-top:1rem;border-top:1px solid var(--line);padding-top:1rem}
+.facts div{text-align:center}.facts b{display:block;font-size:1.25rem;font-variant-numeric:tabular-nums}
+.facts span{color:var(--sec);font-size:.82rem}
+details{margin-top:1rem}summary{font-weight:600;min-height:44px;display:flex;align-items:center;cursor:pointer}
+label{display:flex;justify-content:space-between;align-items:center;gap:1rem;min-height:44px;border-bottom:1px solid var(--line)}
+label:last-of-type{border:0}
+input{width:6.5rem;font:inherit;text-align:right;border:0;background:transparent;color:var(--lab);padding:.6rem 0}
+input:focus{outline:2px solid var(--acc);border-radius:.4rem}
+button{width:100%;min-height:50px;margin-top:1rem;border:0;border-radius:.8rem;background:var(--acc);color:#fff;font:inherit;font-weight:600}
+#msg{min-height:1.4em;margin:.6rem 0 0;font-size:.9rem;color:var(--sec)}
+</style></head><body><main>
+<h1>Solyarka</h1>
+<div class=st role=status aria-live=polite><span class=dot id=dot></span><span id=st>Ulanmoqda...</span></div>
+<section class="card hero" aria-label="Bochkadagi qoldiq">
+<svg viewBox="0 0 200 270" aria-hidden=true>
+<defs><clipPath id=b><path d="M24 78Q24 30 100 26Q176 30 176 78V246Q176 258 164 258H36Q24 258 24 246Z"/></clipPath></defs>
+<rect x=0 y=0 width=200 height=270 style="fill:var(--bg)" clip-path=url(#b) opacity=.6></rect>
+<rect id=fl x=0 y=258 width=200 height=0 style="fill:var(--fuel)" clip-path=url(#b)></rect>
+<path d="M24 78Q24 30 100 26Q176 30 176 78V246Q176 258 164 258H36Q24 258 24 246Z" style="fill:none;stroke:var(--sec);stroke-width:3"></path>
+<rect x=84 y=12 width=32 height=14 rx=3 style="fill:var(--sec)"></rect>
+<g style="stroke:var(--line);stroke-width:2"><path d="M24 130H176M24 194H176"/></g>
+</svg>
+<div class=num><span id=lt>-</span><small>litr</small></div>
+<div class=cap id=cp>&nbsp;</div>
+<div class=facts><div><b id=pc>-</b><span>to'lganlik</span></div><div><b id=sh>-</b><span>sath, sm</span></div><div><b id=ms>-</b><span>masofa, sm</span></div></div>
+</section>
+<details class=card><summary>Bochka o'lchamlari</summary>
+<label>Sensordan tubgacha, sm<input id=s1 inputmode=decimal></label>
+<label>1 sm sath, litr<input id=s2 inputmode=decimal></label>
+<label>To'liq sig'im, litr<input id=s3 inputmode=decimal></label>
+<label>PIN kod<input id=pn type=password inputmode=numeric autocomplete=off></label>
+<button onclick=sv()>O'lchamlarni saqlash</button><p id=msg role=status></p>
+</details></main><script>
+const $=i=>document.getElementById(i);let tol=0;
+function st(c,t){$('dot').style.background=c;$('st').textContent=t}
+async function tk(){try{const r=await(await fetch('/data',{cache:'no-store'})).json();
+if(!tol){$('s1').value=r.sensor_sm;$('s2').value=r.litr_sm;$('s3').value=r.sigim;tol=1}
+$('cp').textContent="Bochka "+r.sigim.toLocaleString('ru-RU')+" litr";
+if(r.litr==null){st('var(--bad)','Datchik javob bermayapti');['lt','pc','sh','ms'].forEach(i=>$(i).textContent='-');return}
+$('lt').textContent=r.litr.toLocaleString('ru-RU');$('pc').textContent=r.foiz+'%';$('sh').textContent=r.sath;$('ms').textContent=r.masofa;
+const h=Math.max(0,Math.min(1,r.foiz/100))*232;$('fl').setAttribute('y',258-h);$('fl').setAttribute('height',h);
+st('var(--ok)',r.yosh<10?'Jonli':'Jonli \u00b7 '+r.yosh+' s oldin')}catch(e){st('var(--bad)',"Qurilma bilan aloqa yo'q")}}
+async function sv(){const q=['s1','s2','s3','pn'].map((i,k)=>['sensor','litr','sigim','pin'][k]+'='+encodeURIComponent($(i).value)).join('&');
+$('msg').textContent='Saqlanmoqda...';try{const r=await(await fetch('/set?'+q,{cache:'no-store'})).json();
+$('msg').textContent=r.ok?"Saqlandi. Saytga ham yuboriladi.":r.xato;$('msg').style.color=r.ok?'var(--ok)':'var(--bad)';if(r.ok){$('pn').value='';tol=0;tk()}}catch(e){$('msg').textContent="Qurilma bilan aloqa yo'q"}}
+tk();setInterval(tk,2000);
+</script></body></html>

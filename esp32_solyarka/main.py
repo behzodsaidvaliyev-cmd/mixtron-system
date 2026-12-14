@@ -1,14 +1,15 @@
 """
 SOLYARKA 1 - zavod 1/2 solyarka bochkasi qoldig'i
 ESP32 / MicroPython v1.28.0
-AJ-SR04M (SR04M-2) ultratovush datchigi -> masofa -> o'z broker (wss 443) -> logger
+A02YYUW (DYP, UART avtomatik) ultratovush datchigi -> masofa -> o'z broker (wss 443) -> logger
 
 Ulanish (3.3 V, rezistorsiz - sensor 3V3 dan oziqlanadi, signal ham 3.3 V):
-    sensor 5V  -> ESP32 3V3
-    sensor GND -> ESP32 GND
-    sensor RX  -> D19 (TRIG)
-    sensor TX  -> D5  (ECHO)
-DIQQAT: sensor VIN (5 V) ga ulansa, TX 5 V chiqaradi - unda D5 oldiga
+    qizil  VCC -> ESP32 3V3
+    qora   GND -> ESP32 GND
+    sariq  RX  -> D19 (rejim: 1 = ishlov berilgan qiymat, 0 = xom qiymat)
+    oq     TX  -> D5  (UART2 RX, 9600 8N1)
+Sim ranglari DFRobot hujjatidan - sensorning o'zida tekshirilsin.
+DIQQAT: sensor 5 V ga ulansa, TX 5 V chiqaradi - unda D5 oldiga
 rezistorli bo'luvchi SHART, aks holda ESP32 kuyadi.
 
 Tarmoq, OTA, WebSocket MQTT va navbat qismlari esp32_zavod1/main.py dan
@@ -32,7 +33,7 @@ import select
 import socket
 import struct
 import binascii
-from machine import Pin, WDT, time_pulse_us
+from machine import Pin, WDT, UART
 
 try:
     from umqtt.simple import MQTTClient
@@ -44,6 +45,15 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 DEVICE = "solyarka1"
+# Boshqa bochka (masalan zavod 3) uchun nom qurilmadagi device_name.txt faylidan
+# olinadi - proshivka bir xil, faqat shu fayl farq qiladi. Fayl yo'q bo'lsa - solyarka1.
+try:
+    with open("device_name.txt") as _f:
+        _n = _f.read().strip()
+    if _n:
+        DEVICE = _n
+except OSError:
+    pass
 
 WIFI_CONFIG_FILE = "wifi_config.json"
 MQTT_CONFIG_FILE = "mqtt_config.json"   # faqat qurilmada, GitHub'ga hech qachon ketmaydi
@@ -59,14 +69,21 @@ MQTT_KEEPALIVE = 60
 MQTT_TOPIC = DEVICE + "/data"
 MQTT_EVENTS_TOPIC = DEVICE + "/events"   # ishlatilmaydi (zavod kodi bilan moslik uchun)
 MQTT_COMMAND_TOPIC = DEVICE + "/command"
+MQTT_REPLY_TOPIC = DEVICE + "/reply"     # masofaviy buyruqlarga javob (logger bu topic'ni o'qimaydi)
+FW_VERSION = "3.0"                       # masofadan ko'rinadi (STATUS)
+WIFI_EXTRA_FILE = "wifi_extra.json"      # zaxira WiFi tarmoqlari [[ssid, parol], ...]
+WIFI_EXTRA_MAX = 5
+UPD_PENDING_FILE = "upd_pending.txt"     # tasdiqlanmagan kod yangilanishi (yuklovchi app.py ham o'qiydi)
 
 # --- Datchik ---
-TRIG_PIN = 19
-ECHO_PIN = 5
-PINGS_PER_SAMPLE = 7            # bitta namuna = shuncha "ping" ning medianasi
-PING_GAP_MS = 60                # aks-sado so'nishi uchun pinglar orasi
-ECHO_TIMEOUT_US = 30000         # ~5 m
-MIN_CM = 20                     # bundan yaqin = o'lik zona / shovqin
+SENSOR_RX_PIN = 5               # sensor TX (oq) -> ESP32 qabul qiladi
+SENSOR_MODE_PIN = 19            # sensor RX (sariq): 1 = ishlov berilgan (barqaror) qiymat
+SENSOR_UART_ID = 2
+SENSOR_UART_TX_PIN = 17         # ishlatilmaydi (TX2 bo'sh), UART uchun shart
+SENSOR_BAUD = 9600
+SAMPLE_WINDOW_MS = 1000         # bitta namuna = shu oraliqdagi kadrlar medianasi
+SAMPLE_MIN_FRAMES = 2           # ishlov berilgan rejimda kadr 100-300 ms da keladi (3-10 ta)
+MIN_CM = 3                      # A02YYUW o'lik zonasi 3 sm
 MAX_CM = 450
 SAMPLE_INTERVAL_S = 2           # har 2 soniyada bitta namuna
 REPORT_INTERVAL_S = 60          # har daqiqada namunalar medianasi yuboriladi
@@ -247,6 +264,57 @@ def set_wifi(ssid, password):
     _atomic_write(WIFI_CONFIG_FILE, ujson.dumps({"ssid": ssid, "password": password}))
 
 
+def _read_wifi_extra():
+    try:
+        with open(WIFI_EXTRA_FILE) as f:
+            return [[s, p] for s, p in ujson.load(f)]
+    except Exception:
+        return []
+
+
+def wifi_networks():
+    """[(ssid, parol), ...] - avval asosiy, keyin zaxiralar (takrorsiz)."""
+    out = []
+    try:
+        out.append(load_wifi_config())
+    except Exception as e:
+        print("[WIFI] wifi_config.json o'qilmadi:", e)
+    for s, p in _read_wifi_extra():
+        s = s.strip()
+        if s and all(s != x for x, _ in out):
+            out.append((s, p.strip()))
+    return out
+
+
+def wifi_set_primary(ssid, password):
+    """Yangi tarmoq ASOSIY bo'ladi, eskisi zaxiraga tushadi: yangisi ishlamasa
+    qurilma o'zi eskisiga o'tadi va aloqasiz qolmaydi."""
+    try:
+        old = load_wifi_config()
+    except Exception:
+        old = None
+    extra = [x for x in _read_wifi_extra() if x[0] != ssid]
+    if old and old[0] != ssid:
+        extra.insert(0, [old[0], old[1]])
+    _atomic_write(WIFI_EXTRA_FILE, ujson.dumps(extra[:WIFI_EXTRA_MAX]))
+    set_wifi(ssid, password)
+
+
+def wifi_add_extra(ssid, password):
+    extra = [x for x in _read_wifi_extra() if x[0] != ssid]
+    extra.insert(0, [ssid, password])
+    _atomic_write(WIFI_EXTRA_FILE, ujson.dumps(extra[:WIFI_EXTRA_MAX]))
+
+
+def wifi_del_extra(ssid):
+    extra = _read_wifi_extra()
+    rest = [x for x in extra if x[0] != ssid]
+    if len(rest) == len(extra):
+        return False
+    _atomic_write(WIFI_EXTRA_FILE, ujson.dumps(rest))
+    return True
+
+
 def _replace(src, dst):
     """src -> dst ko'chirish, dst mavjud bo'lsa ham.
     MUHIM: littlefs'da os.rename mavjud faylni bosib yozadi, lekin FAT bilan
@@ -395,7 +463,13 @@ def wifi_begin():
     if wlan.isconnected():
         _wifi_pending = False
         return True
-    ssid, password = load_wifi_config()
+    tarmoqlar = wifi_networks()
+    if not tarmoqlar:
+        _wifi_pending = False
+        print("[WIFI] saqlangan tarmoq yo'q")
+        return False
+    # Ketma-ket muvaffaqiyatsiz urinishlarda navbat bilan keyingi tarmoq sinaladi
+    ssid, password = tarmoqlar[_wifi_fails % len(tarmoqlar)]
     if _wifi_fails and _wifi_fails % WIFI_RADIO_RESET_AFTER_FAILS == 0:
         print("[WIFI] {} marta ulanmadi - Wi-Fi moduli o'chirib-yoqilmoqda".format(_wifi_fails))
         try:
@@ -522,14 +596,16 @@ def scan_wifi():
     return seen
 
 # ---------------------------------------------------------------------------
-# DATCHIK: AJ-SR04M (TRIG/ECHO rejimi)
+# DATCHIK: A02YYUW (UART avtomatik chiqish)
 # ---------------------------------------------------------------------------
-# Sinovda (2026-11) aniqlangan: bitta "ping" ba'zan javob bermaydi yoki
-# chelak/bochka devoridan qaytgan aks-sadoni ushlaydi. Shu sabab bitta qiymat
-# hech qachon yuborilmaydi: 7 ping -> median (namuna), 30 namuna -> median.
+# Sensor o'zi ~100 ms da bir kadr yuboradi: 0xFF, H, L, SUM
+#   masofa_mm = H * 256 + L,  SUM = (0xFF + H + L) & 0xFF
+# Bitta kadrga ishonilmaydi: SAMPLE_WINDOW_MS ichidagi kadrlar medianasi =
+# namuna; daqiqadagi ~30 namunaning medianasi yuboriladi.
 
-_trig = Pin(TRIG_PIN, Pin.OUT, value=0)
-_echo = Pin(ECHO_PIN, Pin.IN)
+_mode = Pin(SENSOR_MODE_PIN, Pin.OUT, value=1)   # 1 = ishlov berilgan qiymat
+_uart = UART(SENSOR_UART_ID, baudrate=SENSOR_BAUD, bits=8, parity=None, stop=1,
+             rx=SENSOR_RX_PIN, tx=SENSOR_UART_TX_PIN, rxbuf=256)
 
 
 def _median(vals):
@@ -539,35 +615,50 @@ def _median(vals):
     return s[m] if n % 2 else (s[m - 1] + s[m]) / 2
 
 
-def ping_cm():
-    _trig.value(0)
-    time.sleep_us(5)
-    _trig.value(1)
-    time.sleep_us(20)          # AJ-SR04M kamida 10 us talab qiladi
-    _trig.value(0)
-    try:
-        t = time_pulse_us(_echo, 1, ECHO_TIMEOUT_US)
-    except Exception:
-        return None
-    if t <= 0:
-        return None
-    d = t * 0.0343 / 2         # tovush tezligi ~343 m/s (20 C)
-    if d < MIN_CM or d > MAX_CM:
-        return None
-    return d
+def parse_frames(buf):
+    """Baytlardan kadrlarni ajratadi. (masofa_mm ro'yxati, qolgan baytlar).
+    Nazorat yig'indisi mos kelmasa, 1 bayt surilib sinxron qayta qidiriladi."""
+    out = []
+    i = 0
+    n = len(buf)
+    while i + 4 <= n:
+        if buf[i] != 0xFF:
+            i += 1
+            continue
+        h, l, s = buf[i + 1], buf[i + 2], buf[i + 3]
+        if (0xFF + h + l) & 0xFF != s:
+            i += 1
+            continue
+        out.append(h * 256 + l)
+        i += 4
+    return out, bytes(buf[i:])
 
 
 def take_sample():
-    """Bitta namuna: PINGS_PER_SAMPLE ping medianasi. Yarmidan kami javob
-    bersa - namuna ishonchsiz, None."""
+    """Bitta namuna: SAMPLE_WINDOW_MS ichidagi to'g'ri kadrlar medianasi (sm).
+    Kadr kam bo'lsa yoki hammasi diapazondan tashqarida - None."""
+    try:
+        while _uart.any():
+            _uart.read()          # eski kadrlarni tashlab yuborish
+    except Exception:
+        pass
+    buf = b""
     vals = []
-    for _ in range(PINGS_PER_SAMPLE):
-        d = ping_cm()
-        if d is not None:
-            vals.append(d)
-        time.sleep_ms(PING_GAP_MS)
+    t0 = time.ticks_ms()
+    while time.ticks_diff(time.ticks_ms(), t0) < SAMPLE_WINDOW_MS:
+        try:
+            chunk = _uart.read()
+        except Exception:
+            chunk = None
+        if chunk:
+            mm, buf = parse_frames(buf + chunk)
+            for v in mm:
+                cm = v / 10
+                if MIN_CM <= cm <= MAX_CM:
+                    vals.append(cm)
+        time.sleep_ms(20)
     feed_wdt()
-    if len(vals) * 2 < PINGS_PER_SAMPLE:
+    if len(vals) < SAMPLE_MIN_FRAMES:
         return None
     return _median(vals)
 
@@ -776,7 +867,12 @@ def mqtt_message_callback(topic, msg):
         return
     if t != MQTT_COMMAND_TOPIC:
         return
-    print("[MQTT] buyruq:", cmd)
+    # PIN, WiFi paroli va fayl bo'laklari logga chiqmasligi uchun faqat buyruq nomi
+    if cmd.startswith("K|"):
+        print("[MQTT] buyruq: K|***|" + cmd.split("|", 3)[2][:12] if cmd.count("|") >= 2 else "[MQTT] buyruq: K|?")
+        remote_command(cmd)
+        return
+    print("[MQTT] buyruq:", cmd[:40])
     if cmd == "CHECK_UPDATE":
         try:
             check_for_update()
@@ -786,6 +882,8 @@ def mqtt_message_callback(topic, msg):
         print("[MQTT] masofadan qayta yuklash")
         time.sleep(1)
         machine.reset()
+    elif cmd == "STATUS":
+        remote_command(cmd)
 
 
 # ---------------------------------------------------------------------------
@@ -1060,6 +1158,7 @@ def _mqtt_connect_to(host, port):
     client.subscribe(MQTT_COMMAND_TOPIC)
     restore_socket_timeout(client)
     print("[MQTT] ulandi:", host)
+    _reply("ONLINE|{}|fw={}|up={}".format(DEVICE, FW_VERSION, uptime_s()))
     return client
 
 
@@ -1276,6 +1375,464 @@ def flush_event_queue(client):
 
 
 # ---------------------------------------------------------------------------
+# BOCHKA O'LCHAMLARI (telefondan o'zgartiriladi, PIN bilan)
+# ---------------------------------------------------------------------------
+# O'lchamlar QURILMADA saqlanadi va logger'ga "CFG|..." bilan yuboriladi -
+# shunda telefon sahifasi ham, sayt ham bir xil litr ko'rsatadi. PIN faqat
+# qurilmadagi faylda (GitHub'ga ketmaydi). PIN yo'q bo'lsa o'zgartirib bo'lmaydi.
+
+SOZLAMA_FILE = "sozlama.json"
+SOZLAMA_DEFAULT = {"sensor_sm": 200.0, "litr_sm": 28.65, "sigim": 5730.0}
+CFG_RESEND_S = 600              # logger qayta ishga tushsa ham o'lcham tez yetib borsin
+LITR_QADAM = 10                 # sayt bilan bir xil yaxlitlash
+LIVE_SAMPLES = 30               # telefon: oxirgi ~1 daqiqa namunalari medianasi
+PIN_MAX_XATO = 5
+PIN_QULF_S = 300
+
+
+def load_sozlama():
+    s = dict(SOZLAMA_DEFAULT)
+    s["pin"] = ""
+    try:
+        with open(SOZLAMA_FILE) as f:
+            s.update(ujson.load(f))
+    except Exception:
+        pass
+    return s
+
+
+sozlama = load_sozlama()
+_cfg_dirty = True               # yoqilganda bir marta yuboriladi
+_live = []                      # oxirgi namunalar (sm)
+_live_ts = 0                    # oxirgi yaxshi namuna vaqti (uptime_s)
+_pin_xato = 0
+_pin_qulf_gacha = 0
+
+
+def litr_hisobla(masofa):
+    """(sath_sm, litr, foiz). Bochka tik silindr: 1 sm sath doim bir xil hajm."""
+    lpcm = sozlama["litr_sm"]
+    cap = sozlama["sigim"]
+    sath = sozlama["sensor_sm"] - masofa
+    if sath < 0:
+        sath = 0.0
+    if lpcm > 0 and sath > cap / lpcm:
+        sath = cap / lpcm
+    litr = int(round(sath * lpcm / LITR_QADAM)) * LITR_QADAM
+    foiz = int(round(litr * 100 / cap)) if cap > 0 else 0
+    return sath, litr, foiz
+
+
+def live_add(s):
+    global _live_ts
+    _live.append(s)
+    if len(_live) > LIVE_SAMPLES:
+        _live.pop(0)
+    _live_ts = uptime_s()
+
+
+def cfg_line():
+    return "CFG|{}|{}|{}".format(sozlama["sensor_sm"], sozlama["litr_sm"], sozlama["sigim"])
+
+
+# ---------------------------------------------------------------------------
+# TELEFON SAHIFASI (http://solyarka.local, shu WiFi ichida)
+# ---------------------------------------------------------------------------
+# Asosiy tsiklni TO'XTATMAYDI: server soketi bloklanmaydi, har aylanishda
+# bitta so'rov qabul qilinadi va darhol yopiladi. Sahifa HTML i flesh'dagi
+# sahifa.html faylida - RAM'ga faqat yuborish paytida bo'lak-bo'lak chiqadi.
+
+HTTP_PORT = 80
+HOSTNAME = "solyarka"
+
+PAGE_FILE = "sahifa.html"   # telefon sahifasi alohida faylda - RAM'ga faqat bo'lak-bo'lak o'qiladi
+
+_srv = None
+
+
+def web_start():
+    global _srv
+    if _srv is not None:
+        return
+    try:
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", HTTP_PORT))
+        s.listen(2)
+        s.setblocking(False)
+        _srv = s
+        print("[WEB] sahifa: http://{}.local".format(HOSTNAME))
+    except Exception as e:
+        print("[WEB] server ishga tushmadi:", e)
+
+
+def _qs(path):
+    out = {}
+    if "?" not in path:
+        return out
+    for part in path.split("?", 1)[1].split("&"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            v = v.replace("+", " ")
+            # %XX ni ochish (raqam va nuqta uchun yetarli)
+            i = v.find("%")
+            while i >= 0 and i + 2 < len(v) + 1:
+                try:
+                    v = v[:i] + chr(int(v[i + 1:i + 3], 16)) + v[i + 3:]
+                except ValueError:
+                    break
+                i = v.find("%", i + 1)
+            out[k] = v
+    return out
+
+
+def _data_json():
+    d = {"sensor_sm": sozlama["sensor_sm"], "litr_sm": sozlama["litr_sm"], "sigim": sozlama["sigim"],
+         "litr": None, "foiz": None, "sath": None, "masofa": None, "yosh": None}
+    if _live and uptime_s() - _live_ts < 30:
+        m = _median(_live)
+        sath, litr, foiz = litr_hisobla(m)
+        d.update(litr=litr, foiz=foiz, sath=round(sath, 1), masofa=round(m, 1), yosh=uptime_s() - _live_ts)
+    return ujson.dumps(d)
+
+
+def _set_sozlama(q):
+    global _pin_xato, _pin_qulf_gacha, _cfg_dirty
+    if not sozlama.get("pin"):
+        return {"ok": False, "xato": "Qurilmada PIN o'rnatilmagan"}
+    if uptime_s() < _pin_qulf_gacha:
+        return {"ok": False, "xato": "Ko'p xato. 5 daqiqadan keyin urinib ko'ring"}
+    if q.get("pin", "") != sozlama["pin"]:
+        _pin_xato += 1
+        if _pin_xato >= PIN_MAX_XATO:
+            _pin_xato = 0
+            _pin_qulf_gacha = uptime_s() + PIN_QULF_S
+        return {"ok": False, "xato": "PIN noto'g'ri"}
+    _pin_xato = 0
+    try:
+        yangi = {"sensor_sm": float(q["sensor"]), "litr_sm": float(q["litr"]), "sigim": float(q["sigim"])}
+    except Exception:
+        return {"ok": False, "xato": "Raqamlarni to'g'ri kiriting"}
+    if not (30 <= yangi["sensor_sm"] <= 450 and 1 <= yangi["litr_sm"] <= 500 and 10 <= yangi["sigim"] <= 100000):
+        return {"ok": False, "xato": "Qiymat chegaradan tashqarida"}
+    sozlama.update(yangi)
+    try:
+        _atomic_write(SOZLAMA_FILE, ujson.dumps(sozlama))
+    except Exception as e:
+        return {"ok": False, "xato": "Saqlab bo'lmadi: " + str(e)}
+    _cfg_dirty = True
+    print("[SOZLAMA] yangi o'lchamlar:", cfg_line())
+    return {"ok": True}
+
+
+def web_poll():
+    """Bitta so'rovga xizmat qiladi (bo'lsa). Hech qachon uzoq kutmaydi."""
+    if _srv is None:
+        return
+    try:
+        cl, _ = _srv.accept()
+    except OSError:
+        return
+    try:
+        cl.settimeout(3)
+        req = cl.recv(512)
+        line = req.split(b"\r\n", 1)[0].decode()
+        path = line.split(" ")[1] if line.count(" ") >= 2 else "/"
+        if path.startswith("/data"):
+            body, ctype = _data_json(), "application/json"
+        elif path.startswith("/set"):
+            body, ctype = ujson.dumps(_set_sozlama(_qs(path))), "application/json"
+        else:
+            body, ctype = None, "text/html; charset=utf-8"
+        cl.write(b"HTTP/1.0 200 OK\r\nContent-Type: " + ctype.encode() +
+                 b"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+        if body is None:
+            # Sahifa fayldan 1 KB bo'lak bilan - butun HTML hech qachon RAM'da turmaydi
+            with open(PAGE_FILE, "rb") as f:
+                while True:
+                    chunk = f.read(1024)
+                    if not chunk:
+                        break
+                    cl.write(chunk)
+                    feed_wdt()
+        else:
+            cl.write(body.encode())
+    except Exception as e:
+        print("[WEB] so'rovda xato:", e)
+    finally:
+        try:
+            cl.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# MASOFADAN BOSHQARISH
+# ---------------------------------------------------------------------------
+# MQTT "<nom>/command" ga yuboriladi, javob "<nom>/reply" da qaytadi. Serial
+# orqali ham shu buyruqlar ishlaydi (USB da sinash uchun).
+# Format:  K|<PIN>|<BUYRUQ>|<argumentlar>     (PIN = sozlama.json dagi "pin")
+# PIN'siz faqat STATUS va REBOOT. Xato PIN 5 martadan keyin 5 daqiqaga qulflaydi.
+#
+# Dastur kodi yangilanishi: PUT (har bo'lakka ACK) -> COMMIT -> qayta yuklanish.
+# Yangi kod 180 s muammosiz ishlasa tasdiqlanadi; aks holda yuklovchi (app.py)
+# 3 yoqilishdan keyin ESKI fayllarni o'zi tiklaydi (upd_pending.txt + *.bak).
+
+_replies = []
+_reboot_at = 0            # uptime_s; 0 = qayta yuklash kerak emas
+_wifi_reapply = False     # WiFi sozlamasi o'zgardi - tsikl qayta ulanadi
+_put_name = None          # hozir qabul qilinayotgan fayl
+_put_next = 0             # kutilayotgan bo'lak raqami
+_put_ts = 0
+
+
+def _reply(text):
+    print("REPLY|" + text)
+    if len(_replies) < 20:
+        _replies.append(text)
+
+
+def _name_ok(name):
+    if name == "sahifa.html":
+        return True
+    return (len(name) == 6 and name[0] == "q" and name.endswith(".py")
+            and name[1:3].isdigit())
+
+
+def _pin_tekshir(pin):
+    """None = to'g'ri, aks holda xato matni."""
+    global _pin_xato, _pin_qulf_gacha
+    if not sozlama.get("pin"):
+        return "Qurilmada PIN o'rnatilmagan"
+    if uptime_s() < _pin_qulf_gacha:
+        return "PIN qulflangan (5 daqiqa)"
+    if pin != sozlama["pin"]:
+        _pin_xato += 1
+        if _pin_xato >= PIN_MAX_XATO:
+            _pin_xato = 0
+            _pin_qulf_gacha = uptime_s() + PIN_QULF_S
+        return "PIN noto'g'ri"
+    _pin_xato = 0
+    return None
+
+
+def _file_crc(path):
+    crc = 0
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(512)
+            if not b:
+                break
+            crc = binascii.crc32(b, crc)
+    return crc & 0xFFFFFFFF
+
+
+def _wifi_info():
+    ssid = ip = rssi = ""
+    try:
+        w = network.WLAN(network.STA_IF)
+        if w.isconnected():
+            ip = w.ifconfig()[0]
+            try:
+                ssid = w.config("essid")
+            except Exception:
+                pass
+            try:
+                rssi = w.status("rssi")
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return ssid, rssi, ip
+
+
+def _reply_status():
+    ssid, rssi, ip = _wifi_info()
+    _reply("STATUS|{}|fw={}|up={}|mem={}|ssid={}|rssi={}|ip={}|masofa={}|navbat={}|upd={}|cfg={}/{}/{}|broker={}".format(
+        DEVICE, FW_VERSION, uptime_s(), gc.mem_free(), ssid, rssi, ip, _last_dist,
+        _queue_line_count(), "kutilmoqda" if _exists(UPD_PENDING_FILE) else "yoq",
+        sozlama["sensor_sm"], sozlama["litr_sm"], sozlama["sigim"], _broker_idx))
+
+
+def confirm_update_stable():
+    """Yangi kod yetarli vaqt ishladi: eski nusxalar (.bak) va belgi o'chiriladi."""
+    if not _exists(UPD_PENDING_FILE):
+        return
+    try:
+        with open(UPD_PENDING_FILE) as f:
+            lines = f.read().split("\n")
+        for ln in lines[1:]:
+            if len(ln) > 2:
+                _safe_remove(ln[2:] + ".bak")
+    except Exception:
+        pass
+    _safe_remove(UPD_PENDING_FILE)
+    print("[UPD] yangilanish barqaror deb tasdiqlandi")
+
+
+def remote_command(line):
+    global _reboot_at, _wifi_reapply, _put_name, _put_next, _put_ts, _cfg_dirty
+    if line == "STATUS":
+        _reply_status()
+        return
+    p = line.split("|", 3)
+    if len(p) < 3 or p[0] != "K":
+        return
+    err = _pin_tekshir(p[1])
+    if err:
+        _reply("ERR|" + err)
+        return
+    name = p[2]
+    rest = p[3] if len(p) > 3 else ""
+    try:
+        if name == "STATUS":
+            _reply_status()
+        elif name == "SET_CFG":
+            a = rest.split("|")
+            yangi = {"sensor_sm": float(a[0]), "litr_sm": float(a[1]), "sigim": float(a[2])}
+            if not (30 <= yangi["sensor_sm"] <= 450 and 1 <= yangi["litr_sm"] <= 500
+                    and 10 <= yangi["sigim"] <= 100000):
+                raise ValueError("qiymat chegaradan tashqarida")
+            sozlama.update(yangi)
+            _atomic_write(SOZLAMA_FILE, ujson.dumps(sozlama))
+            _cfg_dirty = True
+            _reply("OK|SET_CFG|" + cfg_line())
+        elif name == "SET_PIN":
+            if len(rest) < 4 or "|" in rest:
+                raise ValueError("PIN kamida 4 belgi, '|' bo'lmasin")
+            sozlama["pin"] = rest
+            _atomic_write(SOZLAMA_FILE, ujson.dumps(sozlama))
+            _reply("OK|SET_PIN")
+        elif name == "WIFI_SET" or name == "WIFI_ADD":
+            ssid, pw = rest.split("|", 1)
+            ssid = ssid.strip()
+            if not ssid or (pw and len(pw) < 8):
+                raise ValueError("ssid bo'sh yoki parol 8 belgidan kam")
+            if name == "WIFI_SET":
+                wifi_set_primary(ssid, pw)
+                _wifi_reapply = True
+            else:
+                wifi_add_extra(ssid, pw)
+            _reply("OK|{}|{}".format(name, ssid))
+        elif name == "WIFI_DEL":
+            if not wifi_del_extra(rest):
+                raise ValueError("zaxira ro'yxatda yo'q (asosiyni o'chirib bo'lmaydi)")
+            _reply("OK|WIFI_DEL|" + rest)
+        elif name == "WIFI_LIST":
+            _reply("WIFI_LIST|" + "|".join(s for s, _ in wifi_networks()))
+        elif name == "SCAN":
+            _reply("SCAN|" + ",".join(scan_wifi()))
+        elif name == "NAME":
+            ok = 3 <= len(rest) <= 20
+            for c in rest:
+                if c not in "abcdefghijklmnopqrstuvwxyz0123456789_-":
+                    ok = False
+            if not ok:
+                raise ValueError("nom: 3-20 ta kichik lotin harf/raqam/_/-")
+            _atomic_write("device_name.txt", rest)
+            _reply("OK|NAME|" + rest)
+            _reboot_at = uptime_s() + 3
+        elif name == "REBOOT":
+            _reply("OK|REBOOT")
+            _reboot_at = uptime_s() + 3
+        elif name == "LS":
+            _reply("LS|" + ",".join("{}:{}".format(f, os.stat(f)[6]) for f in sorted(os.listdir())))
+        elif name == "CRC":
+            out = []
+            for fn in rest.split(","):
+                base = fn[:-4] if fn.endswith(".new") else fn
+                if not fn or not _name_ok(base):
+                    raise ValueError("fayl nomi ruxsat etilmagan: " + fn)
+                out.append("{}:{}".format(fn, "{:08x}".format(_file_crc(fn)) if _exists(fn) else "-"))
+            _reply("CRC|" + ",".join(out))
+        elif name == "PUT":
+            fn, idx, n, b64 = rest.split("|", 3)
+            idx = int(idx)
+            n = int(n)
+            if not _name_ok(fn):
+                raise ValueError("fayl nomi ruxsat etilmagan")
+            tmp = fn + ".new"
+            if idx == 0:
+                st = os.statvfs("/")
+                if st[1] * st[3] < 150000:
+                    raise ValueError("flesh xotirasi yetmaydi")
+                with open(tmp, "wb"):
+                    pass
+                _put_name = fn
+                _put_next = 0
+            if fn != _put_name or idx > _put_next:
+                _reply("NAK|{}|{}".format(fn, _put_next if fn == _put_name else 0))
+                return
+            if idx < _put_next:             # ACK yo'qolgan, qayta yuborilgan bo'lak
+                _reply("ACK|{}|{}".format(fn, idx))
+                return
+            data = binascii.a2b_base64(b64)
+            with open(tmp, "ab") as f:
+                f.write(data)
+            _put_next += 1
+            _put_ts = uptime_s()
+            if idx >= n - 1:
+                _put_name = None
+                _reply("PUTDONE|{}|{}|{:08x}".format(fn, os.stat(tmp)[6], _file_crc(tmp)))
+            else:
+                _reply("ACK|{}|{}".format(fn, idx))
+        elif name == "COMMIT":
+            if _exists(UPD_PENDING_FILE):
+                raise ValueError("oldingi yangilanish hali tasdiqlanmagan")
+            fl = [x for x in rest.split(",") if x]
+            yangilar = 0
+            for fn in fl:
+                if not _name_ok(fn):
+                    raise ValueError("fayl nomi ruxsat etilmagan: " + fn)
+                if _exists(fn + ".new"):
+                    yangilar += 1
+                elif not _exists(fn):
+                    raise ValueError("fayl yo'q: " + fn)
+            if not yangilar:
+                raise ValueError("yangi fayl yuborilmagan")
+            plan = []
+            for fn in os.listdir():
+                if _name_ok(fn) and fn[0] == "q" and fn not in fl:
+                    plan.append("D " + fn)          # ro'yxatda yo'q eski qism
+            for fn in fl:
+                if _exists(fn + ".new"):
+                    plan.append(("R " if _exists(fn) else "A ") + fn)
+            # Belgi AVVAL yoziladi: o'rtada quvvat o'chsa ham yuklovchi tiklay oladi
+            _atomic_write(UPD_PENDING_FILE, "0\n" + "\n".join(plan) + "\n")
+            for ln in plan:
+                fn = ln[2:]
+                if ln[0] == "D":
+                    _replace(fn, fn + ".bak")
+                else:
+                    if ln[0] == "R":
+                        _copy_file(fn, fn + ".bak")
+                    _replace(fn + ".new", fn)
+            _put_name = None
+            _reply("OK|COMMIT|{}".format(yangilar))
+            _reboot_at = uptime_s() + 3
+        elif name == "ABORT":
+            _put_name = None
+            for fn in os.listdir():
+                if fn.endswith(".new"):
+                    _safe_remove(fn)
+            _reply("OK|ABORT")
+        elif name == "ROLLBACK":
+            if not _exists(UPD_PENDING_FILE):
+                raise ValueError("qaytariladigan yangilanish yo'q")
+            with open(UPD_PENDING_FILE) as f:
+                lines = f.read().split("\n")
+            lines[0] = "99"
+            _atomic_write(UPD_PENDING_FILE, "\n".join(lines))
+            _reply("OK|ROLLBACK")
+            _reboot_at = uptime_s() + 3
+        else:
+            _reply("ERR|noma'lum buyruq: " + name)
+    except Exception as e:
+        _reply("ERR|{}|{}".format(name, e))
+    gc.collect()
+
+
+# ---------------------------------------------------------------------------
 # SERIAL BUYRUQLAR
 # ---------------------------------------------------------------------------
 
@@ -1313,6 +1870,8 @@ def check_serial_commands():
                 print("[OTA] yangilanish kerak emas")
         except Exception as e:
             print("[OTA] xato:", e)
+    elif line.startswith("K|"):
+        remote_command(line)
     elif line == "STATUS":
         print("STATUS|{}|masofa={}|mem={}|wifi={}|config={}|vaqt={}|navbat={}".format(
             DEVICE, _last_dist, gc.mem_free(), wifi_is_up(),
@@ -1353,7 +1912,7 @@ def boot_safe_window():
 # ---------------------------------------------------------------------------
 
 def main():
-    global wdt, _last_dist
+    global wdt, _last_dist, _cfg_dirty, _wifi_reapply, _put_name, _wifi_fails
 
     if not boot_safe_window():
         return
@@ -1363,6 +1922,11 @@ def main():
     wdt = WDT(timeout=WDT_TIMEOUT_MS)
     print("[BOOT] WDT yoqildi ({} ms)".format(WDT_TIMEOUT_MS))
 
+    # Telefon sahifasi http://solyarka.local - mDNS nomi WiFi yoqilishidan OLDIN qo'yiladi
+    try:
+        network.hostname(HOSTNAME)
+    except Exception as e:
+        print("[WEB] hostname qo'yilmadi:", e)
     try:
         wifi_begin()
     except Exception as e:
@@ -1387,6 +1951,7 @@ def main():
     window = []          # shu daqiqadagi namunalar (sm)
     tries = 0            # shu daqiqadagi urinishlar
     sensor_ok = True
+    last_cfg = now
 
     client = None
     try:
@@ -1420,6 +1985,9 @@ def main():
 
         if wifi_poll():
             last_ntp_retry = 0
+        if wifi_is_up():
+            web_start()
+            web_poll()
 
         # --- Holat chirog'i ---
         if not wifi_is_up():
@@ -1434,6 +2002,7 @@ def main():
         if boot_mono is not None and uptime_s() - boot_mono >= OTA_STABLE_AFTER_S:
             boot_mono = None
             confirm_ota_stable()
+            confirm_update_stable()
 
         # Vaqt sakrasa (NTP) taymerlar tiklanadi - aks holda daqiqalik
         # hisobot yoki namuna "o'tkazib yuborilgan" deb hisoblanardi.
@@ -1441,7 +2010,7 @@ def main():
             last_ntp_resync = now
             if sync_time():
                 now = time.time()
-                last_sample = last_report = last_check_msg = now
+                last_sample = last_report = last_check_msg = last_cfg = now
                 last_wifi_check = last_ntp_retry = last_ota_check = now
 
         if (not _wifi_pending) and now - last_wifi_check >= wifi_retry_interval():
@@ -1458,10 +2027,13 @@ def main():
             last_ntp_retry = now
             if sync_time():
                 now = time.time()
-                last_sample = last_report = last_check_msg = now
+                last_sample = last_report = last_check_msg = last_cfg = now
                 last_wifi_check = last_ntp_retry = last_ota_check = now
 
-        if client is not None and now - last_check_msg >= CHECK_MSG_INTERVAL_S:
+        # Fayl qabul qilinayotganda xabarlar tez-tez tekshiriladi (har aylanishda)
+        if _put_name is not None and uptime_s() - _put_ts > 60:
+            _put_name = None            # yuboruvchi to'xtab qoldi
+        if client is not None and (now - last_check_msg >= CHECK_MSG_INTERVAL_S or _put_name is not None):
             last_check_msg = now
             try:
                 client.check_msg()
@@ -1470,6 +2042,22 @@ def main():
                 print("[MQTT] xabar tekshirishda xato:", e)
                 client = mqtt_close(client)
 
+        # Masofaviy buyruqlarga javoblar
+        while _replies and client is not None:
+            client = mqtt_publish(client, MQTT_REPLY_TOPIC, _replies.pop(0))
+        if _wifi_reapply:
+            _wifi_reapply = False
+            _wifi_fails = 0
+            client = mqtt_close(client)
+            try:
+                network.WLAN(network.STA_IF).disconnect()
+                wifi_begin()
+            except Exception as e:
+                print("[WIFI] qayta ulanib bo'lmadi:", e)
+        if _reboot_at and uptime_s() >= _reboot_at:
+            print("[MQTT] masofaviy buyruq: qayta yuklanmoqda")
+            machine.reset()
+
         # --- Namuna (har 2 s) ---
         if now - last_sample >= SAMPLE_INTERVAL_S:
             last_sample = now
@@ -1477,6 +2065,7 @@ def main():
             s = take_sample()
             if s is not None:
                 window.append(s)
+                live_add(s)
 
         # --- Daqiqalik hisobot ---
         if now - last_report >= REPORT_INTERVAL_S:
@@ -1499,6 +2088,12 @@ def main():
                 except Exception as e:
                     print("[MQTT] qayta ulanish xatosi:", e)
             client = flush_event_queue(client)
+            # O'lchamlar logger'ga: o'zgarganda va har 10 daqiqada
+            if client is not None and (_cfg_dirty or now - last_cfg >= CFG_RESEND_S):
+                client = mqtt_publish(client, MQTT_TOPIC, cfg_line())
+                if client is not None:
+                    _cfg_dirty = False
+                    last_cfg = now
 
             if now - last_ota_check >= OTA_CHECK_INTERVAL_S:
                 last_ota_check = now
