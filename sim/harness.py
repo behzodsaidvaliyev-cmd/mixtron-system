@@ -35,6 +35,7 @@ class World:
         self.mono = 0.0
         self.wifi_up = True
         self.wifi_can_connect = True
+        self.reset_cause = 1          # 1 = elektr yoqildi, 2 = machine.reset()
         self.wifi_ssids_ok = None     # None - har qanday tarmoq; aks holda faqat shu SSID'lar
         self.wifi_tried = []          # qaysi SSID'larga urinildi
         self.ntp_works = True
@@ -102,6 +103,9 @@ def _install_time():
     m.ticks_ms = lambda: int(W.mono * 1000)
     m.ticks_diff = lambda a, b: a - b
     m.localtime = lambda *a: (2026, 8, 11, 12, 0, 0, 0, 0)
+    import time as _t
+    # MicroPython epoch 2000-yildan: CPython gmtime'ga 946684800 qo'shiladi
+    m.gmtime = lambda sec=None: tuple(_t.gmtime((W.clock if sec is None else sec) + 946684800))[:8]
     sys.modules["time"] = m
     return m
 
@@ -160,6 +164,11 @@ class FakeRTC:
     def datetime(self, dt=None):
         if dt is None:
             return ("soat", W.clock)
+        if len(dt) == 8:
+            # haqiqiy qurilmadagi kabi: (yil, oy, kun, hafta_kuni, soat, daq, son, sub)
+            import calendar
+            W.clock = calendar.timegm((dt[0], dt[1], dt[2], dt[4], dt[5], dt[6], 0, 0, 0)) - 946684800
+            return
         W.clock = dt[1]
 
 
@@ -203,8 +212,11 @@ def _install_machine():
     m.WDT = FakeWDT
     m.RTC = FakeRTC
     m.unique_id = lambda: b"\xaa\xbb\xcc\xdd\xee\xff"
-    m.reset = lambda: (_ for _ in ()).throw(DeviceReset("machine.reset()"))
-    m.reset_cause = lambda: 1
+    def _reset():
+        W.reset_cause = 2                # dastur o'zi qayta yukladi
+        raise DeviceReset("machine.reset()")
+    m.reset = _reset
+    m.reset_cause = lambda: W.reset_cause
     m.PWRON_RESET = 1
     m.WDT_RESET = 3
     sys.modules["machine"] = m

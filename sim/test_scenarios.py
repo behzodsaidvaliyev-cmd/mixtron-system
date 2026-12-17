@@ -650,6 +650,41 @@ def run_all():
     check("ish paytida router almashsa yangisiga o'tdi", W.wifi_up and W.wifi_tried[-1:] == ["YangiRouter"],
           str(W.wifi_tried[:5]))
 
+    print("\n=== 27. Internetsiz o'zini qayta yuklasa SOAT YO'QOLMAYDI ===")
+    # 2026-12-16 zavod2: oflayn qayta yuklanishdan keyin YONDI "13:47" bilan
+    # ketdi, aslida 11:45 da bo'lgan.
+    W.__init__()
+    new_device(tmp)
+    for f in ("events_queue.txt", "soat.txt", "offline_reboots.txt"):
+        if os.path.exists(f):
+            os.remove(f)
+    W.wifi_up = False
+    W.wifi_can_connect = False
+    W.pzem_current = 0.0
+    out = boot(2000)                         # 30 daqiqada o'zini qayta yuklaydi
+    check("aloqasizlikda qayta yuklandi", out == "reset", out)
+    check("qayta yuklashdan oldin soat saqlandi", os.path.exists("soat.txt"))
+    haqiqiy = W.clock
+    W.clock = 100000.0                       # haqiqiy ESP32: qayta yuklanganda soat yo'qoladi
+    W.ntp_works = False
+    W.pzem_current = 9.0                     # yangi yoqilishda drobilka yondi
+    out = boot(60)
+    check("soat saqlangan qiymatdan tiklandi (internetsiz)",
+          abs(W.clock - (haqiqiy + 60)) < 15, "farq {:.0f}s".format(W.clock - (haqiqiy + 60)))
+    navbat = open("events_queue.txt").read().splitlines() if os.path.exists("events_queue.txt") else []
+    on = [x for x in navbat if "|ON|" in x]
+    check("YONDI voqeasi aniq vaqt bilan yozildi (taxminiy emas)",
+          bool(on) and int(on[-1].split("|")[1]) > 0, str(on[-1:]))
+    check("soat.txt o'chirildi (bir marta ishlatiladi)", not os.path.exists("soat.txt"))
+
+    print("\n=== 28. Elektr o'chib-yonsa saqlangan soat ISHLATILMAYDI ===")
+    with open("soat.txt", "w") as f:
+        f.write(str(int(haqiqiy)))
+    W.clock = 100000.0
+    W.reset_cause = 1                        # PWRON: o'chiq turgan vaqt noma'lum
+    out = boot(30)
+    check("elektrdan keyin eski soat qo'yilmadi", W.clock < 789000000, str(W.clock))
+
     print("\n" + "=" * 62)
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     total = len(RESULTS)

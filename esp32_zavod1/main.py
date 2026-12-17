@@ -629,6 +629,50 @@ def time_is_valid():
     return time.time() > 789000000
 
 
+# --- Qayta yuklanishda soatni yo'qotmaslik ---
+# 2026-12-16 zavod2: internet 3.5 soat yo'q edi, qurilma o'zini ikki marta
+# qayta yukladi (OFFLINE_REBOOT_S) va har safar soatini yo'qotdi. Internetsiz
+# soat tiklanmagani uchun 11:45 dagi YONDI "13:47" bilan ketdi va smena
+# hisobotining chizig'i motosoatdan 82 daqiqa kam chiqdi. Endi qurilma o'zini
+# o'zi qayta yuklashidan oldin vaqtni yozib qo'yadi va yonganda undan tiklaydi
+# (xatosi bir necha soniya). Elektr o'chib-yonganda (PWRON) o'chiq turgan vaqt
+# noma'lum - u holda tiklanmaydi.
+SOAT_FILE = "soat.txt"
+
+
+def qayta_yukla():
+    try:
+        if time_is_valid():
+            _atomic_write(SOAT_FILE, str(int(time.time())))
+    except Exception:
+        pass
+    machine.reset()
+
+
+def soatni_tikla():
+    try:
+        with open(SOAT_FILE) as f:
+            saqlangan = int(f.read().strip())
+    except Exception:
+        return
+    _safe_remove(SOAT_FILE)
+    if time_is_valid():
+        return                       # soat qayta yuklanishda saqlanib qolgan
+    try:
+        rc = machine.reset_cause()
+    except Exception:
+        rc = 0
+    if rc == getattr(machine, "PWRON_RESET", 1):
+        print("[TIME] elektr o'chib-yongan - saqlangan soat ishlatilmaydi")
+        return
+    t = time.gmtime(saqlangan + 1 + uptime_s())
+    try:
+        machine.RTC().datetime((t[0], t[1], t[2], t[6], t[3], t[4], t[5], 0))
+        print("[TIME] soat qayta yuklanishdan oldingi qiymatdan tiklandi")
+    except Exception as e:
+        print("[TIME] soatni tiklab bo'lmadi:", e)
+
+
 def sync_time():
     """NTP sinxronizatsiyasi. Vaqt SAKRAB ketishi mumkin (2000 -> 2026), shu
     sabab chaqirgan joy taymerlarni qayta hisoblashi shart (aks holda
@@ -907,9 +951,7 @@ def check_for_update():
     _replace(tmp_path, APP_FILE)
     print("[OTA] yangi kod o'rnatildi, qayta yuklanmoqda...")
     time.sleep(1)
-    machine.reset()
-
-
+    qayta_yukla()
 def handle_ota_rollback():
     """Yoqilishda chaqiriladi. Yangi OTA kodiga bir necha yoqilish imkoni
     beriladi; shuncha urinishdan keyin ham barqarorlik tasdiqlanmasa, eski
@@ -944,7 +986,7 @@ def handle_ota_rollback():
     try:
         _copy_file(OTA_PREV_FILE, APP_FILE)
         time.sleep(1)
-        machine.reset()
+        qayta_yukla()
     except Exception as e:
         print("[OTA] orqaga qaytishda xato:", e)
 
@@ -994,7 +1036,7 @@ def mqtt_message_callback(topic, msg):
     elif cmd == "REBOOT":
         print("[MQTT] masofadan qayta yuklash")
         time.sleep(1)
-        machine.reset()
+        qayta_yukla()
     elif cmd.startswith("SET_THRESHOLD|"):
         try:
             value = float(cmd.split("|", 1)[1])
@@ -1557,7 +1599,7 @@ def check_serial_commands():
             set_wifi(ssid, password)
             print("WIFI_SET_OK")
             time.sleep(1)
-            machine.reset()
+            qayta_yukla()
         except Exception as e:
             print("WIFI_SET_ERROR|" + str(e))
 
@@ -1596,9 +1638,7 @@ def check_serial_commands():
     elif line == "REBOOT":
         print("REBOOTING")
         time.sleep(1)
-        machine.reset()
-
-
+        qayta_yukla()
 # ---------------------------------------------------------------------------
 # BOOT: QUTQARUV OYNASI
 # ---------------------------------------------------------------------------
@@ -1633,6 +1673,7 @@ def main():
     if not boot_safe_window():
         return  # xavfsiz rejim: WDT yoqilmaydi, REPL bilan ishlash mumkin
 
+    soatni_tikla()          # o'zi qayta yuklagan bo'lsa - soat saqlangan qiymatdan
     handle_ota_rollback()   # nosoz OTA'dan keyin eski versiyani tiklaydi
 
     wdt = WDT(timeout=WDT_TIMEOUT_MS)
@@ -1710,8 +1751,7 @@ def main():
             except Exception:
                 pass
             time.sleep(1)
-            machine.reset()
-
+            qayta_yukla()
         # --- Motosoatni masofadan to'g'rilash (SET_MOTOSOAT) ---
         if _motosoat_buyruq is not None:
             yangi = _motosoat_buyruq
@@ -1884,9 +1924,7 @@ def run():
         except Exception:
             pass
         time.sleep(5)
-        machine.reset()
-
-
+        qayta_yukla()
 if __name__ == "__main__":
     run()
 
