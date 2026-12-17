@@ -684,6 +684,23 @@ def solyarka_voqealar_hisobla(seriya, min_l=SOLYARKA_HODISA_MIN_L, oraliq_s=SOLY
     return out
 
 
+SOLYARKA_KIRIM_MIN_L = 20.0  # kirim (to'ldirish) kamida shuncha; undan kichigi datchik shovqini/harorat siljishi
+SOLYARKA_JUFT_L = 6.0        # shundan kichik va 30 daq ichida teskari hodisa bilan juft bo'lsa - shovqin
+SOLYARKA_JUFT_S = 1800
+
+
+def solyarka_shovqin_ol(voqealar, kirim_min_l=SOLYARKA_KIRIM_MIN_L):
+    """1 mm li tebranish (2-3 litr) chiqim+kirim juftligi bo'lib qolmasin, kichik "kirim" ham bo'lmasin."""
+    ochir = set()
+    for i in range(len(voqealar) - 1):
+        a, b = voqealar[i], voqealar[i + 1]
+        if (a["tur"] != b["tur"] and a["litr"] <= SOLYARKA_JUFT_L and b["litr"] <= SOLYARKA_JUFT_L
+                and b["t0"] - a["t1"] <= SOLYARKA_JUFT_S):
+            ochir.update((i, i + 1))
+    return [v for i, v in enumerate(voqealar)
+            if i not in ochir and not (v["tur"] == "kirim" and v["litr"] < kirim_min_l)]
+
+
 def solyarka_voqealar_json(conn, device, kun=7, min_l=SOLYARKA_HODISA_MIN_L, hozir=None):
     hozir = int(time.time()) if hozir is None else hozir
     with db_lock:
@@ -696,7 +713,7 @@ def solyarka_voqealar_json(conn, device, kun=7, min_l=SOLYARKA_HODISA_MIN_L, hoz
         bolak.setdefault(t // SOLYARKA_BOLAK_S * SOLYARKA_BOLAK_S, []).append(m)
     kalitlar = sorted(bolak)
     litrlar = _median3([solyarka_litr(_median(bolak[k]), olcham, qadam=None)[1] for k in kalitlar])
-    voqealar = solyarka_voqealar_hisobla(list(zip(kalitlar, litrlar)), min_l)
+    voqealar = solyarka_shovqin_ol(solyarka_voqealar_hisobla(list(zip(kalitlar, litrlar)), min_l))
 
     def vaqt(ts):
         return time.strftime("%Y-%m-%d %H:%M", time.gmtime(ts + UZ_OFFSET))
