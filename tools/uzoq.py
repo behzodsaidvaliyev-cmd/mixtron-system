@@ -57,6 +57,7 @@ class MQTTTransport:
         import paho.mqtt.client as mqtt
         self.cmd_topic = qurilma + "/command"
         self.rep_topic = qurilma + "/reply"
+        self.online_ts = 0
         self.q = queue.Queue()
         self.ok = threading.Event()
         c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
@@ -73,7 +74,10 @@ class MQTTTransport:
                 print("Broker ulanishni rad etdi:", rc)
 
         def on_message(cl, ud, msg):
-            self.q.put(msg.payload.decode("utf-8", "replace"))
+            t = msg.payload.decode("utf-8", "replace")
+            if t.startswith("ONLINE|"):
+                self.online_ts = time.time()     # _drain() o'chirsa ham yo'qolmaydi
+            self.q.put(t)
 
         c.on_connect = on_connect
         c.on_message = on_message
@@ -229,7 +233,16 @@ class Boshqaruv:
                            check=True, stdout=subprocess.DEVNULL)
         fayllar = sorted(f for f in os.listdir(QISMLAR) if re.fullmatch(r"q\d\d\.py", f)) + ["sahifa.html"]
         local = {f: zlib.crc32(open(os.path.join(QISMLAR, f), "rb").read()) & 0xFFFFFFFF for f in fayllar}
-        r = self.buyruq("CRC", ",".join(fayllar), ok="CRC|", timeout=20)
+        beri = time.time()
+        try:
+            r = self.buyruq("CRC", ",".join(fayllar), ok="CRC|", timeout=20)
+        except Xato:
+            if self.serial:
+                raise
+            print("CRC javobi kelmadi - plata qayta ulanishini kutyapman...")
+            if not self.online_kut(300, beri):
+                raise
+            r = self.buyruq("CRC", ",".join(fayllar), ok="CRC|", timeout=20)
         qurilmada = {}
         for item in r.split("|", 1)[1].split(","):
             k, _, v = item.partition(":")
@@ -242,12 +255,43 @@ class Boshqaruv:
         print("O'zgargan fayllar:", ", ".join(ozgargan))
         t0 = time.time()
         for f in ozgargan:
-            self.fayl_yubor(os.path.join(QISMLAR, f), f, bolak)
+            # Zaif WiFi'da plata TLS ichida qotib, 120 s da WDT bilan qayta
+            # yonishi mumkin (17.12 sinov). Shunda qaytib ulanishini kutib,
+            # faylni boshidan qayta yuboramiz. Tayyor .new fayllar saqlanadi.
+            for urin in range(3):
+                beri = time.time()
+                try:
+                    self.fayl_yubor(os.path.join(QISMLAR, f), f, bolak)
+                    break
+                except Xato as e:
+                    if urin == 2 or self.serial:
+                        raise
+                    print("  {} - plata qayta ulanishini kutyapman...".format(e))
+                    if not self.online_kut(300, beri):
+                        raise Xato("plata 5 daqiqada qaytib ulanmadi")
+                    print("  qayta urinish:", f)
             print("  yuborildi:", f)
         print("Yuborish tugadi ({:.0f} s). Qo'llanmoqda...".format(time.time() - t0))
         self.buyruq("COMMIT", ",".join(fayllar), ok="OK|COMMIT", urinish=1, timeout=25)
         print("Qurilma qayta yuklanmoqda va yangi kodni sinaydi...")
         self.tugashini_kut()
+
+    def online_kut(self, sekund, beri=None):
+        """Plata qayta ulanib ONLINE yuborishini kutadi (MQTT). beri - shu
+        paytdan keyin kelgan ONLINE ham hisoblanadi (navbatdan o'chgan bo'lsa ham)."""
+        t_end = time.time() + sekund
+        while time.time() < t_end:
+            if beri and getattr(self.tr, "online_ts", 0) >= beri:
+                time.sleep(3)
+                return True
+            try:
+                r = self.tr.q.get(timeout=2)
+            except queue.Empty:
+                continue
+            if r and r.startswith("ONLINE|"):
+                time.sleep(3)
+                return True
+        return False
 
     def tugashini_kut(self):
         t_end = time.time() + (60 if self.serial else 240)
@@ -287,7 +331,7 @@ def main():
     ap.add_argument("-q", "--qurilma", default="solyarka3")
     ap.add_argument("--papka", help="mqtt_config.json va sozlama.json joylashgan papka")
     ap.add_argument("--serial", metavar="COM", help="MQTT o'rniga USB (masalan COM3)")
-    ap.add_argument("--bolak", type=int, help="fayl bo'lagi hajmi (bayt, standart: MQTT 1500, serial 150)")
+    ap.add_argument("--bolak", type=int, help="fayl bo'lagi hajmi (bayt, standart: MQTT 600, serial 150)")
     ap.add_argument("-v", "--batafsil", action="store_true", help="serial: qurilma chiqishini ham ko'rsat")
     ap.add_argument("--build-yoq", action="store_true", help="yangila: qismlarni qayta yig'masdan mavjudini yuborish")
     ap.add_argument("buyruq")
@@ -308,7 +352,7 @@ def main():
         b = Boshqaruv(tr, pin, bool(a.serial))
         b.build = not a.build_yoq
         c, x = a.buyruq, a.args
-        bolak = a.bolak or (150 if a.serial else 1500)
+        bolak = a.bolak or (150 if a.serial else 600)   # 1500 da plata qotgan (17.12)
         if c == "holat":
             b.holat()
         elif c == "skan":

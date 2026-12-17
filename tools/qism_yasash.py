@@ -22,13 +22,27 @@ import tokenize
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(ROOT, "esp32_solyarka")
 OUT_DIR = os.path.join(SRC_DIR, "qismlar")
-MAX_BYTES = 6000
+MAX_BYTES = 6500
+SEP = "#@@\n"            # qism ichidagi gaplar chegarasi (yuklovchi shu bo'yicha bo'ladi)
 
 # Qismli yig'ishda OTA o'chiriladi: OTA bitta app.mpy ni almashtiradi,
 # qismlar bilan ishlamaydi (yangilash faqat USB orqali).
 OVERRIDES = {
     "OTA_ENABLED = True": "OTA_ENABLED = False",
 }
+
+# Qismli yig'ishda GitHub OTA o'chiq (OTA_ENABLED=False): uning kodi RAM'ni
+# bekorga band qilardi, shuning uchun bo'sh "tuynuk" bilan almashtiriladi.
+STUBS = {
+    "check_for_update": "def check_for_update():\n    return False\n",
+    "handle_ota_rollback": "def handle_ota_rollback():\n    pass\n",
+    "confirm_ota_stable": "def confirm_ota_stable():\n    pass\n",
+}
+DROP = {"_files_identical"}
+# Eng katta funksiya eng birinchi kompilyatsiya qilinadi: kompilyatsiya vaqtincha
+# ko'p RAM oladi, yuklangan kod hali oz bo'lganda bu cho'qqi Python heap'ni
+# kengaytirmaydi (kengayish TLS uchun kerakli RAM'ni yeb qo'yadi).
+FIRST = ["main"]
 
 LOADER = '''# Yuklovchi: q01.py, q02.py ... qismlarini birma-bir kompilyatsiya qiladi.
 # Hammasi shu modulning globals() ichiga tushadi - main.py dagi "import app;
@@ -90,25 +104,53 @@ try:
 except Exception as _e:
     print("[YUKLOVCHI] WiFi oldindan yoqilmadi:", _e)
 gc.collect()
-_i = 1
+_ldi = 1
 while True:
     try:
-        _f = open("q%02d.py" % _i)
+        _ldf = open("q%02d.py" % _ldi)
     except OSError:
         break
-    _s = _f.read()
-    _f.close()
-    exec(_s, globals())
-    _s = None
+    # Qism "#@@" qatori bilan top-level gaplarga bo'lingan. Fayl QATOR-QATOR
+    # o'qiladi va har bir gap alohida kompilyatsiya qilinadi: butun faylni
+    # (va uning bo'laklangan nusxasini) birdaniga xotiraga olish Python heap'ni
+    # kengaytirib, TLS uchun kerakli RAM'ni yeb qo'yadi.
+    _ldp = ""
+    while True:
+        _ldl = _ldf.readline()
+        if _ldl == "#@@\\n" or not _ldl:
+            if _ldp:
+                exec(_ldp, globals())
+                _ldp = ""
+                gc.collect()
+            if not _ldl:
+                break
+        else:
+            _ldp += _ldl
+    _ldf.close()
+    _ldl = None
     gc.collect()
-    _i += 1
-print("[YUKLOVCHI] {} qism yuklandi, bo'sh RAM: {}".format(_i - 1, gc.mem_free()))
+    _ldi += 1
+print("[YUKLOVCHI] {} qism yuklandi, bo'sh RAM: {}".format(_ldi - 1, gc.mem_free()))
 try:
     import esp32
-    print("[YUKLOVCHI] eng katta bo'sh blok:",
-          max(h[2] for h in esp32.idf_heap_info(esp32.HEAP_DATA)))
-except Exception:
-    pass
+    import machine
+    _big = max(h[2] for h in esp32.idf_heap_info(esp32.HEAP_DATA))
+    print("[YUKLOVCHI] eng katta bo'sh blok:", _big)
+    # Ba'zi yuklashlarda (taxminan yarmida, tasodifiy) Python heap IDF'ning
+    # katta blokini egallab oladi: ~32 KB qoladi, TLS esa ~33 KB so'raydi ->
+    # serverga ulanish xato beradi yoki qotadi. Bunday holatda qayta yuklanadi,
+    # eng ko'pi 6 marta (hisob RTC xotirada - soft reset'dan o'tadi). 6 dan
+    # keyin baribir davom etadi: oflayn o'lchash va navbat ishlayveradi.
+    _rtc = machine.RTC()
+    _m = _rtc.memory()
+    _n = _m[1] if len(_m) == 2 and _m[:1] == b"R" else 0
+    if _big < 70000 and _n < 6:
+        _rtc.memory(bytes((82, _n + 1)))
+        print("[YUKLOVCHI] xotira kam - qayta yuklanmoqda ({}/6)".format(_n + 1))
+        machine.reset()
+    _rtc.memory(b"")
+except Exception as _e:
+    print("[YUKLOVCHI] xotira tekshiruvi:", _e)
 '''
 
 
@@ -132,28 +174,58 @@ def build():
     skip = comment_lines(src)
     tree = ast.parse(src)
 
-    parts = []
+    parts, first, head = [], [], []
     for i, node in enumerate(tree.body):
         if i == 0 and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
             continue                                    # modul docstring'i
+        name = getattr(node, "name", None)
+        if name in DROP:
+            continue
+        if name in STUBS:
+            parts.append(STUBS[name])
+            continue
         start = node.lineno
         if getattr(node, "decorator_list", None):
             start = min(d.lineno for d in node.decorator_list)
         body = [lines[n - 1].rstrip() for n in range(start, node.end_lineno + 1)
                 if n not in skip]
-        parts.append("\n".join(body) + "\n")
+        text = "\n".join(body) + "\n"
+        # Faqat yon ta'siri yo'q "def" lar (dekorator ham, default qiymat ham yo'q)
+        # oldinga olinadi: ular kattadan kichikka kompilyatsiya qilinadi.
+        a = getattr(node, "args", None)
+        pure = (isinstance(node, ast.FunctionDef) and not node.decorator_list
+                and a is not None and not a.defaults and not any(a.kw_defaults))
+        # Sinflar ham (masalan WSStream ~2.7 KB) boshida, heap toza paytda
+        # kompilyatsiya qilinadi: yuklash oxirida bo'laklangan heap'da ular
+        # Python heap'ni IDF hisobidan ~60 KB kengaytirib, TLS uchun joy
+        # qoldirmasdi (2026-12-17 qurilmada gapma-gap o'lchab topilgan).
+        klass = isinstance(node, ast.ClassDef) and not node.decorator_list
+        # Sinf asosi (MQTTClient) va modullar undan OLDIN kerak: importlar
+        # (try ichidagi importlar ham) eng boshiga, asl tartibda.
+        imp = isinstance(node, (ast.Import, ast.ImportFrom)) or (
+            isinstance(node, ast.Try)
+            and all(isinstance(x, (ast.Import, ast.ImportFrom)) for x in node.body))
+        if imp:
+            head.append(text)
+        elif pure or klass:
+            first.append(text)
+        else:
+            parts.append(text)
+    first.sort(key=lambda t: -len(t))
+    parts = head + first + parts
 
     chunks, cur = [], ""
     for p in parts:
         if cur and len((cur + p).encode()) > MAX_BYTES:
             chunks.append(cur)
             cur = ""
-        cur += p
+        cur += (SEP if cur else "") + p
     if cur:
         chunks.append(cur)
 
     for c in chunks:
-        compile(c, "qism", "exec")                       # har bir qism o'zi to'liq Python
+        for piece in c.split(SEP):
+            compile(piece, "qism", "exec")               # har bir gap o'zi to'liq Python
 
     os.makedirs(OUT_DIR, exist_ok=True)
     for name in os.listdir(OUT_DIR):            # eski qismlar (soni kamaygan bo'lsa ham)

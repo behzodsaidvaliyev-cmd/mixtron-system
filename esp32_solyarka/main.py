@@ -33,7 +33,12 @@ import select
 import socket
 import struct
 import binascii
+import math
 from machine import Pin, WDT, UART
+try:
+    import esp32
+except ImportError:
+    esp32 = None
 
 try:
     from umqtt.simple import MQTTClient
@@ -70,7 +75,7 @@ MQTT_TOPIC = DEVICE + "/data"
 MQTT_EVENTS_TOPIC = DEVICE + "/events"   # ishlatilmaydi (zavod kodi bilan moslik uchun)
 MQTT_COMMAND_TOPIC = DEVICE + "/command"
 MQTT_REPLY_TOPIC = DEVICE + "/reply"     # masofaviy buyruqlarga javob (logger bu topic'ni o'qimaydi)
-FW_VERSION = "3.0"                       # masofadan ko'rinadi (STATUS)
+FW_VERSION = "3.4"                       # masofadan ko'rinadi (STATUS)
 WIFI_EXTRA_FILE = "wifi_extra.json"      # zaxira WiFi tarmoqlari [[ssid, parol], ...]
 WIFI_EXTRA_MAX = 5
 UPD_PENDING_FILE = "upd_pending.txt"     # tasdiqlanmagan kod yangilanishi (yuklovchi app.py ham o'qiydi)
@@ -92,6 +97,10 @@ REPORT_INTERVAL_S = 60          # har daqiqada namunalar medianasi yuboriladi
 # ustidan yana 5 daqiqalik median va yaxlitlash qo'yadi.
 
 CHECK_MSG_INTERVAL_S = 1
+MQTT_PING_S = 20        # mobil modemlar jim ulanishni ~30-60 s da uzadi: har 20 s da PINGREQ
+TLS_MIN_BLOCK = 40000       # TLS handshake uchun eng kam IDF bo'sh blok (bayt)
+WS_IO_TIMEOUT_MS = 15000    # TLS o'qish/yozish/handshake uchun eng ko'p kutish
+LOWMEM_REBOOT_AFTER_S = 200  # shundan keyin xotira kam bo'lsa darhol qayta yuklanadi
 
 WIFI_CONNECT_TIMEOUT_S = 15
 WIFI_HEALTH_INTERVAL_S = 30
@@ -922,14 +931,27 @@ class WSStream:
         self._nb = not flag
 
     def settimeout(self, t):
-        self.raw.settimeout(t)
+        pass                    # TLS soketi bloklanmaydigan; muddat _wait() da
+
+    def _wait(self, ev, t0):
+        """TLS soketi BLOKLANMAYDIGAN: har o'qish/yozish (va handshake) eng
+        ko'pi WS_IO_TIMEOUT_MS kutadi. Bloklanadigan TLS chaqiruvi zaif
+        WiFi'da ESP32'da abadiy qotib qolardi (17.12 sinov: handshake, ping,
+        PUT paytida) - soket vaqt chegarasi TLS'ga ta'sir qilmaydi."""
+        if time.ticks_diff(time.ticks_ms(), t0) > WS_IO_TIMEOUT_MS:
+            raise OSError("ws: vaqt tugadi")
+        p = select.poll()
+        p.register(self.raw, ev)
+        p.poll(50)
 
     def _send(self, data):
         mv = memoryview(data)
+        t0 = time.ticks_ms()
         while len(mv):
             n = self.raw.write(mv)
-            if not n:
-                raise OSError("ws: yozib bo'lmadi")
+            if n is None or n == 0:          # hozir yozib bo'lmaydi (yoki handshake)
+                self._wait(select.POLLOUT, t0)
+                continue
             mv = mv[n:]
 
     def _frame_out(self, op, data):
@@ -951,8 +973,12 @@ class WSStream:
 
     def _rx(self, n):
         out = b""
+        t0 = time.ticks_ms()
         while len(out) < n:
             b = self.raw.read(n - len(out))
+            if b is None:                    # ma'lumot hali kelmagan
+                self._wait(select.POLLIN, t0)
+                continue
             if not b:
                 raise OSError("ws: ulanish yopildi")
             out += b
@@ -1022,7 +1048,12 @@ class WSMQTTClient(MQTTClient):
         raw = socket.socket()
         raw.settimeout(timeout or SOCKET_TIMEOUT_S)
         raw.connect(socket.getaddrinfo(self.server, self.port)[0][-1])
+        # Handshake BLOKLANADIGAN rejimda: bloklanmaydigan handshake sinovda
+        # (17.12) xotira xatosini ~10% dan ~60% ga oshirdi. Zaif WiFi'da u
+        # qotsa - WDT qutqaradi. Undan keyingi barcha o'qish/yozish esa
+        # bloklanmaydigan, vaqt chegarasi bilan (WSStream._wait).
         tls = ssl.wrap_socket(raw, server_hostname=self.server, cert_reqs=ssl.CERT_NONE)
+        tls.setblocking(False)
         host = self.server.encode() if isinstance(self.server, str) else self.server
         key = binascii.b2a_base64(os.urandom(16)).strip()
         ws = WSStream(tls)
@@ -1039,6 +1070,7 @@ class WSMQTTClient(MQTTClient):
             tls.close()
             raise OSError("ws: upgrade rad etildi: " + resp.split(b"\r\n", 1)[0].decode())
         self.sock = ws
+        print("[WS] upgrade qabul qilindi")
         # Quyidagi - umqtt.simple connect() dagi CONNECT paketi (o'zgarishsiz).
         premsg = bytearray(b"\x10\0\0\0\0\0")
         msg = bytearray(b"\x04MQTT\x04\x02\0\0")
@@ -1124,8 +1156,51 @@ def publish_event(client, out):
         client.publish(MQTT_EVENTS_TOPIC, out)
 
 
+def _idf_big():
+    """IDF heap'dagi eng katta bo'sh blok: TLS handshake shu yerdan oladi."""
+    try:
+        return max(h[2] for h in esp32.idf_heap_info(esp32.HEAP_DATA))
+    except Exception:
+        return -1
+
+
+TLS_REBOOTS_FILE = "tls_reboots.txt"
+
+
+def low_mem_reboot(e):
+    """TLS handshake xotira topolmadi (ALLOC_FAILED, taxminan har 3-urinishda,
+    xotira bir xil bo'lsa ham) yoki heap allaqachon bo'lingan. Muvaffaqiyatsiz
+    handshake heap'ni ~23 KB ga tushiradi va bu o'zidan o'tmaydi - faqat
+    qayta yuklash tiklaydi (~20 s). Ketma-ket ko'pi 5 marta darhol; keyin va
+    yangi kod sinovda bo'lsa (u 180 s da tasdiqlanadi, oldingi qayta yuklashlar
+    uni orqaga qaytarardi) - LOWMEM_REBOOT_AFTER_S dan keyin."""
+    t = str(e)
+    if "xotira kam" not in t and "ALLOC" not in t:
+        return
+    n = int(_read_float(TLS_REBOOTS_FILE, 0))
+    tez = n < 5 and not _exists(UPD_PENDING_FILE)
+    if tez or uptime_s() >= LOWMEM_REBOOT_AFTER_S:
+        print("[MQTT] TLS uchun xotira yo'q - qayta yuklanmoqda")
+        try:
+            _atomic_write(TLS_REBOOTS_FILE, str(n + 1))
+        except Exception:
+            pass
+        time.sleep(1)
+        machine.reset()
+
+
 def _mqtt_connect_to(host, port):
     gc.collect()  # SSL handshake uchun maksimal bo'sh xotira
+    try:
+        _h = esp32.idf_heap_info(esp32.HEAP_DATA)
+        print("[MQTT] ulanish oldidan: idf jami", sum(h[1] for h in _h), "katta", max(h[2] for h in _h),
+              "| py band", gc.mem_alloc(), "bo'sh", gc.mem_free())
+    except Exception:
+        pass
+    # ~33 KB kerak. Kam bo'lsa handshake xato beradi yoki ABADIY qotadi (WDT) -
+    # urinmaymiz: o'lchash davom etadi, oflayn chegarada o'zi qayta yuklanadi.
+    if 0 <= _idf_big() < TLS_MIN_BLOCK:
+        raise OSError("TLS uchun xotira kam: {}".format(_idf_big()))
     if host == OWN_BROKER:
         client = WSMQTTClient(
             client_id=MQTT_CLIENT_ID,
@@ -1157,9 +1232,25 @@ def _mqtt_connect_to(host, port):
     restore_socket_timeout(client)      # o'rnatilgan ulanishga chegara qo'yiladi
     client.subscribe(MQTT_COMMAND_TOPIC)
     restore_socket_timeout(client)
-    print("[MQTT] ulandi:", host)
+    _safe_remove(TLS_REBOOTS_FILE)
+    print("[MQTT] ulandi:", host, "| idf katta", _idf_big(), "py band", gc.mem_alloc())
     _reply("ONLINE|{}|fw={}|up={}".format(DEVICE, FW_VERSION, uptime_s()))
     return client
+
+
+def mqtt_ping(client):
+    """Ulanishni tirik tutuvchi PINGREQ (javobini check_msg o'qiydi)."""
+    if client is None:
+        return None
+    if not net_write_ready(client):
+        print("[MQTT] soket yozishga tayyor emas - o'lik ulanish yopildi")
+        return mqtt_close(client)
+    try:
+        client.ping()
+        return client
+    except Exception as e:
+        print("[MQTT] ping xatosi:", e)
+        return mqtt_close(client)
 
 
 def mqtt_close(client):
@@ -1409,10 +1500,28 @@ _pin_xato = 0
 _pin_qulf_gacha = 0
 
 
+def yotiq_hajm_l(D, L, h):
+    """Yotiq silindr: D diametr, L uzunlik, h suyuqlik balandligi (hammasi sm) -> litr."""
+    r = D / 2.0
+    if h <= 0:
+        return 0.0
+    if h >= D:
+        h = D
+    seg = r * r * math.acos((r - h) / r) - (r - h) * math.sqrt(max(0.0, 2 * r * h - h * h))
+    return seg * L / 1000.0
+
+
 def litr_hisobla(masofa):
-    """(sath_sm, litr, foiz). Bochka tik silindr: 1 sm sath doim bir xil hajm."""
-    lpcm = sozlama["litr_sm"]
+    """(sath_sm, litr, foiz). "tik" bochkada 1 sm sath doim bir xil hajm;
+    "yotiq" bochkada hajm sathga nochiziqli (yotiq silindr formulasi)."""
     cap = sozlama["sigim"]
+    if sozlama.get("shakl") == "yotiq":
+        D = sozlama["diametr_sm"]
+        sath = min(max(sozlama["sensor_sm"] - masofa, 0.0), D)
+        litr = int(round(yotiq_hajm_l(D, sozlama["uzunlik_sm"], sath) / LITR_QADAM)) * LITR_QADAM
+        foiz = int(round(litr * 100 / cap)) if cap > 0 else 0
+        return sath, litr, foiz
+    lpcm = sozlama["litr_sm"]
     sath = sozlama["sensor_sm"] - masofa
     if sath < 0:
         sath = 0.0
@@ -1432,7 +1541,10 @@ def live_add(s):
 
 
 def cfg_line():
-    return "CFG|{}|{}|{}".format(sozlama["sensor_sm"], sozlama["litr_sm"], sozlama["sigim"])
+    t = "CFG|{}|{}|{}".format(sozlama["sensor_sm"], sozlama["litr_sm"], sozlama["sigim"])
+    if sozlama.get("shakl") == "yotiq":
+        t += "|yotiq|{}|{}".format(sozlama["diametr_sm"], sozlama["uzunlik_sm"])
+    return t
 
 
 # ---------------------------------------------------------------------------
@@ -1616,14 +1728,21 @@ def _pin_tekshir(pin):
     return None
 
 
+_crc_buf = bytearray(512)
+
+
 def _file_crc(path):
+    # Bitta tayyor bufer: har o'qishda yangi bytes yaratilsa Python heap
+    # kengayib, TLS yozishga IDF xotira qolmasdi (17.12: CRC javobi ketmadi).
     crc = 0
+    mv = memoryview(_crc_buf)
     with open(path, "rb") as f:
         while True:
-            b = f.read(512)
-            if not b:
+            n = f.readinto(_crc_buf)
+            if not n:
                 break
-            crc = binascii.crc32(b, crc)
+            crc = binascii.crc32(mv[:n], crc)
+    gc.collect()
     return crc & 0xFFFFFFFF
 
 
@@ -1670,8 +1789,205 @@ def confirm_update_stable():
     print("[UPD] yangilanish barqaror deb tasdiqlandi")
 
 
+def _cmd_set_cfg(rest):
+    global _cfg_dirty
+    a = rest.split("|")
+    yangi = {"sensor_sm": float(a[0]), "litr_sm": float(a[1]), "sigim": float(a[2])}
+    if not (30 <= yangi["sensor_sm"] <= 450 and 1 <= yangi["litr_sm"] <= 500
+            and 10 <= yangi["sigim"] <= 100000):
+        raise ValueError("qiymat chegaradan tashqarida")
+    sozlama.update(yangi)
+    _atomic_write(SOZLAMA_FILE, ujson.dumps(sozlama))
+    _cfg_dirty = True
+    _reply("OK|SET_CFG|" + cfg_line())
+
+
+def _cmd_set_pin(rest):
+    if len(rest) < 4 or "|" in rest:
+        raise ValueError("PIN kamida 4 belgi, '|' bo'lmasin")
+    sozlama["pin"] = rest
+    _atomic_write(SOZLAMA_FILE, ujson.dumps(sozlama))
+    _reply("OK|SET_PIN")
+
+
+def _wifi_args(rest):
+    ssid, pw = rest.split("|", 1)
+    ssid = ssid.strip()
+    if not ssid or (pw and len(pw) < 8):
+        raise ValueError("ssid bo'sh yoki parol 8 belgidan kam")
+    return ssid, pw
+
+
+def _cmd_wifi_set(rest):
+    global _wifi_reapply
+    ssid, pw = _wifi_args(rest)
+    wifi_set_primary(ssid, pw)
+    _wifi_reapply = True
+    _reply("OK|WIFI_SET|" + ssid)
+
+
+def _cmd_wifi_add(rest):
+    ssid, pw = _wifi_args(rest)
+    wifi_add_extra(ssid, pw)
+    _reply("OK|WIFI_ADD|" + ssid)
+
+
+def _cmd_wifi_del(rest):
+    if not wifi_del_extra(rest):
+        raise ValueError("zaxira ro'yxatda yo'q (asosiyni o'chirib bo'lmaydi)")
+    _reply("OK|WIFI_DEL|" + rest)
+
+
+def _cmd_wifi_list(rest):
+    _reply("WIFI_LIST|" + "|".join(s for s, _ in wifi_networks()))
+
+
+def _cmd_scan(rest):
+    _reply("SCAN|" + ",".join(scan_wifi()))
+
+
+def _cmd_name(rest):
+    ok = 3 <= len(rest) <= 20
+    for c in rest:
+        if c not in "abcdefghijklmnopqrstuvwxyz0123456789_-":
+            ok = False
+    if not ok:
+        raise ValueError("nom: 3-20 ta kichik lotin harf/raqam/_/-")
+    _atomic_write("device_name.txt", rest)
+    _reply("OK|NAME|" + rest)
+    _later_reboot()
+
+
+def _later_reboot():
+    global _reboot_at
+    _reboot_at = uptime_s() + 3
+
+
+def _cmd_reboot(rest):
+    _reply("OK|REBOOT")
+    _later_reboot()
+
+
+def _cmd_ls(rest):
+    _reply("LS|" + ",".join("{}:{}".format(f, os.stat(f)[6]) for f in sorted(os.listdir())))
+
+
+def _cmd_crc(rest):
+    out = []
+    for fn in rest.split(","):
+        base = fn[:-4] if fn.endswith(".new") else fn
+        if not fn or not _name_ok(base):
+            raise ValueError("fayl nomi ruxsat etilmagan: " + fn)
+        out.append("{}:{}".format(fn, "{:08x}".format(_file_crc(fn)) if _exists(fn) else "-"))
+    _reply("CRC|" + ",".join(out))
+
+
+def _cmd_put(rest):
+    global _put_name, _put_next, _put_ts
+    fn, idx, n, b64 = rest.split("|", 3)
+    idx = int(idx)
+    n = int(n)
+    if not _name_ok(fn):
+        raise ValueError("fayl nomi ruxsat etilmagan")
+    tmp = fn + ".new"
+    if idx == 0:
+        st = os.statvfs("/")
+        if st[1] * st[3] < 150000:
+            raise ValueError("flesh xotirasi yetmaydi")
+        with open(tmp, "wb"):
+            pass
+        _put_name = fn
+        _put_next = 0
+    if fn != _put_name or idx > _put_next:
+        _reply("NAK|{}|{}".format(fn, _put_next if fn == _put_name else 0))
+        return
+    if idx < _put_next:             # ACK yo'qolgan, qayta yuborilgan bo'lak
+        _reply("ACK|{}|{}".format(fn, idx))
+        return
+    data = binascii.a2b_base64(b64)
+    with open(tmp, "ab") as f:
+        f.write(data)
+    _put_next += 1
+    _put_ts = uptime_s()
+    if idx >= n - 1:
+        _put_name = None
+        _reply("PUTDONE|{}|{}|{:08x}".format(fn, os.stat(tmp)[6], _file_crc(tmp)))
+    else:
+        _reply("ACK|{}|{}".format(fn, idx))
+
+
+def _commit_plan(fl):
+    yangilar = 0
+    for fn in fl:
+        if not _name_ok(fn):
+            raise ValueError("fayl nomi ruxsat etilmagan: " + fn)
+        if _exists(fn + ".new"):
+            yangilar += 1
+        elif not _exists(fn):
+            raise ValueError("fayl yo'q: " + fn)
+    if not yangilar:
+        raise ValueError("yangi fayl yuborilmagan")
+    plan = []
+    for fn in os.listdir():
+        if _name_ok(fn) and fn[0] == "q" and fn not in fl:
+            plan.append("D " + fn)          # ro'yxatda yo'q eski qism
+    for fn in fl:
+        if _exists(fn + ".new"):
+            plan.append(("R " if _exists(fn) else "A ") + fn)
+    return plan, yangilar
+
+
+def _cmd_commit(rest):
+    global _put_name
+    if _exists(UPD_PENDING_FILE):
+        raise ValueError("oldingi yangilanish hali tasdiqlanmagan")
+    plan, yangilar = _commit_plan([x for x in rest.split(",") if x])
+    # Belgi AVVAL yoziladi: o'rtada quvvat o'chsa ham yuklovchi tiklay oladi
+    _atomic_write(UPD_PENDING_FILE, "0\n" + "\n".join(plan) + "\n")
+    for ln in plan:
+        fn = ln[2:]
+        if ln[0] == "D":
+            _replace(fn, fn + ".bak")
+        else:
+            if ln[0] == "R":
+                _copy_file(fn, fn + ".bak")
+            _replace(fn + ".new", fn)
+    _put_name = None
+    _reply("OK|COMMIT|{}".format(yangilar))
+    _later_reboot()
+
+
+def _cmd_abort(rest):
+    global _put_name
+    _put_name = None
+    for fn in os.listdir():
+        if fn.endswith(".new"):
+            _safe_remove(fn)
+    _reply("OK|ABORT")
+
+
+def _cmd_rollback(rest):
+    if not _exists(UPD_PENDING_FILE):
+        raise ValueError("qaytariladigan yangilanish yo'q")
+    with open(UPD_PENDING_FILE) as f:
+        lines = f.read().split("\n")
+    lines[0] = "99"
+    _atomic_write(UPD_PENDING_FILE, "\n".join(lines))
+    _reply("OK|ROLLBACK")
+    _later_reboot()
+
+
+_CMDS = {
+    "STATUS": lambda rest: _reply_status(),
+    "SET_CFG": _cmd_set_cfg, "SET_PIN": _cmd_set_pin,
+    "WIFI_SET": _cmd_wifi_set, "WIFI_ADD": _cmd_wifi_add, "WIFI_DEL": _cmd_wifi_del,
+    "WIFI_LIST": _cmd_wifi_list, "SCAN": _cmd_scan,
+    "NAME": _cmd_name, "REBOOT": _cmd_reboot, "LS": _cmd_ls, "CRC": _cmd_crc,
+    "PUT": _cmd_put, "COMMIT": _cmd_commit, "ABORT": _cmd_abort, "ROLLBACK": _cmd_rollback,
+}
+
+
 def remote_command(line):
-    global _reboot_at, _wifi_reapply, _put_name, _put_next, _put_ts, _cfg_dirty
     if line == "STATUS":
         _reply_status()
         return
@@ -1683,150 +1999,12 @@ def remote_command(line):
         _reply("ERR|" + err)
         return
     name = p[2]
-    rest = p[3] if len(p) > 3 else ""
+    fn = _CMDS.get(name)
+    if fn is None:
+        _reply("ERR|noma'lum buyruq: " + name)
+        return
     try:
-        if name == "STATUS":
-            _reply_status()
-        elif name == "SET_CFG":
-            a = rest.split("|")
-            yangi = {"sensor_sm": float(a[0]), "litr_sm": float(a[1]), "sigim": float(a[2])}
-            if not (30 <= yangi["sensor_sm"] <= 450 and 1 <= yangi["litr_sm"] <= 500
-                    and 10 <= yangi["sigim"] <= 100000):
-                raise ValueError("qiymat chegaradan tashqarida")
-            sozlama.update(yangi)
-            _atomic_write(SOZLAMA_FILE, ujson.dumps(sozlama))
-            _cfg_dirty = True
-            _reply("OK|SET_CFG|" + cfg_line())
-        elif name == "SET_PIN":
-            if len(rest) < 4 or "|" in rest:
-                raise ValueError("PIN kamida 4 belgi, '|' bo'lmasin")
-            sozlama["pin"] = rest
-            _atomic_write(SOZLAMA_FILE, ujson.dumps(sozlama))
-            _reply("OK|SET_PIN")
-        elif name == "WIFI_SET" or name == "WIFI_ADD":
-            ssid, pw = rest.split("|", 1)
-            ssid = ssid.strip()
-            if not ssid or (pw and len(pw) < 8):
-                raise ValueError("ssid bo'sh yoki parol 8 belgidan kam")
-            if name == "WIFI_SET":
-                wifi_set_primary(ssid, pw)
-                _wifi_reapply = True
-            else:
-                wifi_add_extra(ssid, pw)
-            _reply("OK|{}|{}".format(name, ssid))
-        elif name == "WIFI_DEL":
-            if not wifi_del_extra(rest):
-                raise ValueError("zaxira ro'yxatda yo'q (asosiyni o'chirib bo'lmaydi)")
-            _reply("OK|WIFI_DEL|" + rest)
-        elif name == "WIFI_LIST":
-            _reply("WIFI_LIST|" + "|".join(s for s, _ in wifi_networks()))
-        elif name == "SCAN":
-            _reply("SCAN|" + ",".join(scan_wifi()))
-        elif name == "NAME":
-            ok = 3 <= len(rest) <= 20
-            for c in rest:
-                if c not in "abcdefghijklmnopqrstuvwxyz0123456789_-":
-                    ok = False
-            if not ok:
-                raise ValueError("nom: 3-20 ta kichik lotin harf/raqam/_/-")
-            _atomic_write("device_name.txt", rest)
-            _reply("OK|NAME|" + rest)
-            _reboot_at = uptime_s() + 3
-        elif name == "REBOOT":
-            _reply("OK|REBOOT")
-            _reboot_at = uptime_s() + 3
-        elif name == "LS":
-            _reply("LS|" + ",".join("{}:{}".format(f, os.stat(f)[6]) for f in sorted(os.listdir())))
-        elif name == "CRC":
-            out = []
-            for fn in rest.split(","):
-                base = fn[:-4] if fn.endswith(".new") else fn
-                if not fn or not _name_ok(base):
-                    raise ValueError("fayl nomi ruxsat etilmagan: " + fn)
-                out.append("{}:{}".format(fn, "{:08x}".format(_file_crc(fn)) if _exists(fn) else "-"))
-            _reply("CRC|" + ",".join(out))
-        elif name == "PUT":
-            fn, idx, n, b64 = rest.split("|", 3)
-            idx = int(idx)
-            n = int(n)
-            if not _name_ok(fn):
-                raise ValueError("fayl nomi ruxsat etilmagan")
-            tmp = fn + ".new"
-            if idx == 0:
-                st = os.statvfs("/")
-                if st[1] * st[3] < 150000:
-                    raise ValueError("flesh xotirasi yetmaydi")
-                with open(tmp, "wb"):
-                    pass
-                _put_name = fn
-                _put_next = 0
-            if fn != _put_name or idx > _put_next:
-                _reply("NAK|{}|{}".format(fn, _put_next if fn == _put_name else 0))
-                return
-            if idx < _put_next:             # ACK yo'qolgan, qayta yuborilgan bo'lak
-                _reply("ACK|{}|{}".format(fn, idx))
-                return
-            data = binascii.a2b_base64(b64)
-            with open(tmp, "ab") as f:
-                f.write(data)
-            _put_next += 1
-            _put_ts = uptime_s()
-            if idx >= n - 1:
-                _put_name = None
-                _reply("PUTDONE|{}|{}|{:08x}".format(fn, os.stat(tmp)[6], _file_crc(tmp)))
-            else:
-                _reply("ACK|{}|{}".format(fn, idx))
-        elif name == "COMMIT":
-            if _exists(UPD_PENDING_FILE):
-                raise ValueError("oldingi yangilanish hali tasdiqlanmagan")
-            fl = [x for x in rest.split(",") if x]
-            yangilar = 0
-            for fn in fl:
-                if not _name_ok(fn):
-                    raise ValueError("fayl nomi ruxsat etilmagan: " + fn)
-                if _exists(fn + ".new"):
-                    yangilar += 1
-                elif not _exists(fn):
-                    raise ValueError("fayl yo'q: " + fn)
-            if not yangilar:
-                raise ValueError("yangi fayl yuborilmagan")
-            plan = []
-            for fn in os.listdir():
-                if _name_ok(fn) and fn[0] == "q" and fn not in fl:
-                    plan.append("D " + fn)          # ro'yxatda yo'q eski qism
-            for fn in fl:
-                if _exists(fn + ".new"):
-                    plan.append(("R " if _exists(fn) else "A ") + fn)
-            # Belgi AVVAL yoziladi: o'rtada quvvat o'chsa ham yuklovchi tiklay oladi
-            _atomic_write(UPD_PENDING_FILE, "0\n" + "\n".join(plan) + "\n")
-            for ln in plan:
-                fn = ln[2:]
-                if ln[0] == "D":
-                    _replace(fn, fn + ".bak")
-                else:
-                    if ln[0] == "R":
-                        _copy_file(fn, fn + ".bak")
-                    _replace(fn + ".new", fn)
-            _put_name = None
-            _reply("OK|COMMIT|{}".format(yangilar))
-            _reboot_at = uptime_s() + 3
-        elif name == "ABORT":
-            _put_name = None
-            for fn in os.listdir():
-                if fn.endswith(".new"):
-                    _safe_remove(fn)
-            _reply("OK|ABORT")
-        elif name == "ROLLBACK":
-            if not _exists(UPD_PENDING_FILE):
-                raise ValueError("qaytariladigan yangilanish yo'q")
-            with open(UPD_PENDING_FILE) as f:
-                lines = f.read().split("\n")
-            lines[0] = "99"
-            _atomic_write(UPD_PENDING_FILE, "\n".join(lines))
-            _reply("OK|ROLLBACK")
-            _reboot_at = uptime_s() + 3
-        else:
-            _reply("ERR|noma'lum buyruq: " + name)
+        fn(p[3] if len(p) > 3 else "")
     except Exception as e:
         _reply("ERR|{}|{}".format(name, e))
     gc.collect()
@@ -1943,6 +2121,7 @@ def main():
     last_sample = 0
     last_report = now
     last_check_msg = now
+    last_ping = uptime_s()
     last_ota_check = now
     last_wifi_check = now
     last_ntp_retry = now
@@ -1954,10 +2133,8 @@ def main():
     last_cfg = now
 
     client = None
-    try:
-        client = mqtt_connect()
-    except Exception as e:
-        print("[MQTT] boshlang'ich ulanish xatosi:", e)
+    mqtt_first = False       # WiFi ulangach birinchi MQTT urinishi qilindimi
+    wifi_up_at = 0
 
     offline_reboots = int(_read_float(OFFLINE_REBOOTS_FILE, 0))
     offline_limit = min(OFFLINE_REBOOT_S * (2 ** min(offline_reboots, 8)), OFFLINE_REBOOT_MAX_S)
@@ -1985,7 +2162,23 @@ def main():
 
         if wifi_poll():
             last_ntp_retry = 0
-        if wifi_is_up():
+        # TLS xotirani eng ko'p shu paytda topadi: veb-server va boshqa
+        # ishlar heap'ni bo'lib tashlamasidan OLDIN birinchi ulanish qilinadi.
+        # WiFi ulangan ZAHOTI (NTP, veb-server heap'ni bo'lishidan oldin) -
+        # 3-5 s kutish sinovda natijani yomonlashtirdi (17.12). 0 = WiFi yo'q.
+        if not wifi_is_up():
+            wifi_up_at = 0
+        elif not wifi_up_at:
+            wifi_up_at = uptime_s()
+        if wifi_up_at and not mqtt_first and uptime_s() - wifi_up_at >= 0:
+            mqtt_first = True
+            if client is None:
+                try:
+                    client = mqtt_connect()
+                except Exception as e:
+                    print("[MQTT] birinchi ulanish xatosi:", e)
+                    low_mem_reboot(e)
+        if wifi_is_up() and mqtt_first:      # veb-server TLS urinishidan KEYIN
             web_start()
             web_poll()
 
@@ -2030,6 +2223,13 @@ def main():
                 last_sample = last_report = last_check_msg = last_cfg = now
                 last_wifi_check = last_ntp_retry = last_ota_check = now
 
+        # Fayl qabul qilinayotganda ping yuborilmaydi: ma'lumot baribir oqib
+        # turibdi, kelayotgan katta xabar bilan bir paytda TLS write esa qotib
+        # qolgan (2026-12-17, masofaviy yangilash sinovida).
+        if client is not None and _put_name is None and uptime_s() - last_ping >= MQTT_PING_S:
+            last_ping = uptime_s()
+            client = mqtt_ping(client)
+
         # Fayl qabul qilinayotganda xabarlar tez-tez tekshiriladi (har aylanishda)
         if _put_name is not None and uptime_s() - _put_ts > 60:
             _put_name = None            # yuboruvchi to'xtab qoldi
@@ -2044,7 +2244,10 @@ def main():
 
         # Masofaviy buyruqlarga javoblar
         while _replies and client is not None:
-            client = mqtt_publish(client, MQTT_REPLY_TOPIC, _replies.pop(0))
+            _rt = _replies.pop(0)
+            print("[REPLY] yuborilmoqda:", len(_rt), "bayt")
+            client = mqtt_publish(client, MQTT_REPLY_TOPIC, _rt)
+            print("[REPLY] yuborildi" if client is not None else "[REPLY] yuborilmadi")
         if _wifi_reapply:
             _wifi_reapply = False
             _wifi_fails = 0
@@ -2087,6 +2290,7 @@ def main():
                     client = mqtt_connect()
                 except Exception as e:
                     print("[MQTT] qayta ulanish xatosi:", e)
+                    low_mem_reboot(e)
             client = flush_event_queue(client)
             # O'lchamlar logger'ga: o'zgarganda va har 10 daqiqada
             if client is not None and (_cfg_dirty or now - last_cfg >= CFG_RESEND_S):
