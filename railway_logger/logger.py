@@ -502,6 +502,12 @@ def solyarka_saqla(conn, device, line):
                 (device, ts, masofa if masofa > 0 else None, yaxshi, jami, hozir),
             )
             conn.commit()
+        # Deploy logida ko'rinsin (DATA qatorlari kabi): masofa va undan hisoblangan litr
+        litr_matn = "-"
+        if masofa > 0:
+            litr_matn = "%.1f" % solyarka_litr(masofa, solyarka_olcham(conn, device), qadam=None)[1]
+        print("[SOLYARKA] saved ({}): masofa={} sm litr={} yaxshi={}/{} ts={}".format(
+            device, masofa if masofa > 0 else "yo'q", litr_matn, yaxshi, jami, ts))
     except Exception as e:
         print("[SOLYARKA] parse/save error:", e, "line:", line)
 
