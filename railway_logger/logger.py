@@ -687,6 +687,7 @@ def solyarka_voqealar_hisobla(seriya, min_l=SOLYARKA_HODISA_MIN_L, oraliq_s=SOLY
 SOLYARKA_KIRIM_MIN_L = 20.0  # kirim (to'ldirish) kamida shuncha; undan kichigi datchik shovqini/harorat siljishi
 SOLYARKA_JUFT_L = 6.0        # shundan kichik va 30 daq ichida teskari hodisa bilan juft bo'lsa - shovqin
 SOLYARKA_JUFT_S = 1800
+SOLYARKA_QAYTISH_ULUSH = 0.2  # chiqimdan keyin shu ulushgacha ko'tarilish - to'lqin qaytishi, kirim emas
 
 
 def solyarka_shovqin_ol(voqealar, kirim_min_l=SOLYARKA_KIRIM_MIN_L):
@@ -697,8 +698,23 @@ def solyarka_shovqin_ol(voqealar, kirim_min_l=SOLYARKA_KIRIM_MIN_L):
         if (a["tur"] != b["tur"] and a["litr"] <= SOLYARKA_JUFT_L and b["litr"] <= SOLYARKA_JUFT_L
                 and b["t0"] - a["t1"] <= SOLYARKA_JUFT_S):
             ochir.update((i, i + 1))
-    return [v for i, v in enumerate(voqealar)
-            if i not in ochir and not (v["tur"] == "kirim" and v["litr"] < kirim_min_l)]
+    natija = []
+    for i, v in enumerate(voqealar):
+        if i in ochir:
+            continue
+        v = dict(v)
+        # Nasos to'xtagach suyuqlik to'lqini sathni biroz ko'taradi: chiqimdan keyingi kichik "kirim" - qaytish,
+        # u chiqimdan ayriladi (haqiqiy sarf sof farq).
+        oldingi = natija[-1] if natija else None
+        if (v["tur"] == "kirim" and oldingi and oldingi["tur"] == "chiqim"
+                and v["t0"] - oldingi["t1"] <= SOLYARKA_JUFT_S and v["litr"] <= SOLYARKA_QAYTISH_ULUSH * oldingi["litr"]):
+            oldingi["litr"] -= v["litr"]
+            oldingi["l1"] += v["litr"]
+            continue
+        if v["tur"] == "kirim" and v["litr"] < kirim_min_l:
+            continue
+        natija.append(v)
+    return natija
 
 
 def solyarka_voqealar_json(conn, device, kun=7, min_l=SOLYARKA_HODISA_MIN_L, hozir=None):
@@ -712,7 +728,11 @@ def solyarka_voqealar_json(conn, device, kun=7, min_l=SOLYARKA_HODISA_MIN_L, hoz
     for t, m in rows:
         bolak.setdefault(t // SOLYARKA_BOLAK_S * SOLYARKA_BOLAK_S, []).append(m)
     kalitlar = sorted(bolak)
-    litrlar = _median3([solyarka_litr(_median(bolak[k]), olcham, qadam=None)[1] for k in kalitlar])
+    # litr <= 0: datchik bochka tubidan tashqari masofa o'qigan (yoqilganda, uzilishda) - bu bo'sh bochka emas, o'tkazib yuboramiz
+    juft = [(k, solyarka_litr(_median(bolak[k]), olcham, qadam=None)[1]) for k in kalitlar]
+    juft = [(k, l) for k, l in juft if l > 0.5]
+    kalitlar = [k for k, _ in juft]
+    litrlar = _median3([l for _, l in juft])
     voqealar = solyarka_shovqin_ol(solyarka_voqealar_hisobla(list(zip(kalitlar, litrlar)), min_l))
 
     def vaqt(ts):
