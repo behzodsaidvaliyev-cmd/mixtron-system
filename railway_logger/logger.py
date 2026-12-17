@@ -557,9 +557,10 @@ def yotiq_hajm_l(D, L, h):
     return seg * L / 1000.0
 
 
-def solyarka_litr(masofa, olcham=None):
+def solyarka_litr(masofa, olcham=None, qadam=SOLYARKA_QADAM_L):
     """Masofadan (sm) sath va litr. Tik bochkada 1 sm sath doim bir xil hajm;
-    yotiq bochkada (shakl="yotiq") hajm yotiq silindr formulasi bilan hisoblanadi."""
+    yotiq bochkada (shakl="yotiq") hajm yotiq silindr formulasi bilan hisoblanadi.
+    qadam=None bo'lsa litr yaxlitlanmaydi (kirim/chiqim hodisalarini topish uchun)."""
     o = olcham or (SOLYARKA_SENSOR_SM, SOLYARKA_LITR_SM, SOLYARKA_SIGIM)
     sensor, lpcm, sigim = o[:3]
     if len(o) >= 7 and o[4] == "yotiq" and o[5] and o[6]:
@@ -568,7 +569,8 @@ def solyarka_litr(masofa, olcham=None):
     else:
         sath = max(0.0, min(sensor - masofa, sigim / lpcm))
         litr = sath * lpcm
-    litr = int(round(litr / SOLYARKA_QADAM_L) * SOLYARKA_QADAM_L)
+    if qadam:
+        litr = int(round(litr / qadam) * qadam)
     return sath, litr
 
 
@@ -612,6 +614,102 @@ def solyarka_json(conn, device, soat=24, hozir=None):
         for k, v in sorted(bolak.items())
     ]
     return natija
+
+
+SOLYARKA_BOLAK_S = 300       # hodisalar uchun o'lchovlar 5 daqiqalik medianaga yig'iladi
+SOLYARKA_HODISA_MIN_L = 1.0  # shundan kichik o'zgarish kirim/chiqim hisoblanmaydi
+SOLYARKA_ORALIQ_S = 1800     # bundan uzun o'lchovsiz oraliq - o'zgarish vaqti noaniq
+
+
+def _median3(qiymatlar):
+    """Siljuvchi 3 ta medianasi: bitta bo'laklik tebranish (shovqin) hodisa bo'lib qolmasin."""
+    n = len(qiymatlar)
+    if n < 3:
+        return list(qiymatlar)
+    return [qiymatlar[0]] + [_median(qiymatlar[i - 1:i + 2]) for i in range(1, n - 1)] + [qiymatlar[-1]]
+
+
+def solyarka_voqealar_hisobla(seriya, min_l=SOLYARKA_HODISA_MIN_L, oraliq_s=SOLYARKA_ORALIQ_S):
+    """seriya = [(ts, litr_float)] vaqt bo'yicha tartiblangan.
+    Qaytaradi [{tur, t0, t1, l0, l1, litr, oraliq, davom}]: litr pasaysa "chiqim", ko'tarilsa "kirim".
+    Hodisa - darajaning min_l dan katta davomli o'zgarishi; daraja 2 bo'lak (10 daq) o'zgarmasa tugaydi."""
+    if len(seriya) < 2:
+        return []
+    out = []
+
+    def yop(f, davom=False):
+        d = f["l1"] - f["l0"]
+        if abs(d) >= min_l:
+            out.append({"tur": "kirim" if d > 0 else "chiqim", "t0": f["t0"], "t1": f["t1"],
+                        "l0": f["l0"], "l1": f["l1"], "litr": abs(d), "oraliq": f["oraliq"], "davom": davom})
+
+    base_t, base_l = seriya[0]
+    faol = None
+    for t, l in seriya[1:]:
+        if faol:
+            if t - faol["t1"] > oraliq_s:            # aloqa uzilgan oraliq: hodisani shu yerda yopamiz
+                yop(faol)
+                faol = None
+                base_t, base_l = t, l
+                continue
+            yon = faol["yon"]
+            if (l - faol["l1"]) * yon > 0 and abs(l - faol["l1"]) >= min_l * 0.5:
+                faol["t1"], faol["l1"], faol["tinch"] = t, l, 0
+                continue
+            if (faol["l1"] - l) * yon >= min_l:       # teskari tomonga yurdi: eskisini yopib, yangisini boshlaymiz
+                yop(faol)
+                base_t, base_l = faol["t1"], faol["l1"]
+                faol = None
+            else:
+                faol["tinch"] += 1
+                if faol["tinch"] >= 2:
+                    yop(faol)
+                    base_t, base_l = faol["t1"], faol["l1"]
+                    faol = None
+                else:
+                    continue
+        # tinch holat: daraja bazadan min_l ga siljisa hodisa boshlanadi
+        if t - base_t > oraliq_s and abs(l - base_l) >= min_l:
+            # o'lchovsiz uzun oraliqda daraja o'zgargan - aniq vaqt noma'lum, oraliq sifatida yozamiz
+            f = {"t0": base_t, "l0": base_l, "t1": t, "l1": l, "oraliq": True}
+            yop(f)
+            base_t, base_l = t, l
+        elif abs(l - base_l) >= min_l:
+            faol = {"yon": 1 if l > base_l else -1, "t0": base_t, "l0": base_l,
+                    "t1": t, "l1": l, "tinch": 0, "oraliq": False}
+        else:
+            base_t = t
+    if faol:
+        yop(faol, davom=faol["tinch"] < 2)
+    return out
+
+
+def solyarka_voqealar_json(conn, device, kun=7, min_l=SOLYARKA_HODISA_MIN_L, hozir=None):
+    hozir = int(time.time()) if hozir is None else hozir
+    with db_lock:
+        rows = conn.execute(
+            "SELECT ts, masofa FROM solyarka WHERE device = ? AND ts >= ? AND masofa IS NOT NULL "
+            "ORDER BY ts", (device, hozir - kun * 86400)).fetchall()
+    olcham = solyarka_olcham(conn, device)
+    bolak = {}
+    for t, m in rows:
+        bolak.setdefault(t // SOLYARKA_BOLAK_S * SOLYARKA_BOLAK_S, []).append(m)
+    kalitlar = sorted(bolak)
+    litrlar = _median3([solyarka_litr(_median(bolak[k]), olcham, qadam=None)[1] for k in kalitlar])
+    voqealar = solyarka_voqealar_hisobla(list(zip(kalitlar, litrlar)), min_l)
+
+    def vaqt(ts):
+        return time.strftime("%Y-%m-%d %H:%M", time.gmtime(ts + UZ_OFFSET))
+
+    royxat = [{"tur": v["tur"], "boshlanish": vaqt(v["t0"]), "tugash": vaqt(v["t1"]),
+               "litr": round(v["litr"], 1), "oldin": round(v["l0"]), "keyin": round(v["l1"]),
+               "oraliq": v["oraliq"], "davom": v["davom"]} for v in voqealar]
+    royxat.reverse()          # yangisi birinchi
+    return {
+        "qurilma": device, "kun": kun, "min_l": min_l, "voqealar": royxat,
+        "jami_chiqim": round(sum(v["litr"] for v in voqealar if v["tur"] == "chiqim"), 1),
+        "jami_kirim": round(sum(v["litr"] for v in voqealar if v["tur"] == "kirim"), 1),
+    }
 
 
 def local_midnight_utc_ts(date_str):
@@ -1032,6 +1130,15 @@ class Handler(BaseHTTPRequestHandler):
                 soat = 24
             qurilma = params.get("qurilma", ["solyarka1"])[0]
             self._send_json(solyarka_json(conn, qurilma, soat), cors=True)
+
+        elif parsed.path == "/solyarka/voqealar":
+            # Kirim (bochka to'ldirilgan) va chiqim (solyarka olingan) hodisalari, vaqti bilan.
+            try:
+                kun = min(30, max(1, int(params.get("kun", ["7"])[0])))
+            except ValueError:
+                kun = 7
+            qurilma = params.get("qurilma", ["solyarka1"])[0]
+            self._send_json(solyarka_voqealar_json(conn, qurilma, kun), cors=True)
 
         elif parsed.path == "/holat":
             zavodlar = jimlik_holati(conn)
