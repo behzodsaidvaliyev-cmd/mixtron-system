@@ -49,6 +49,13 @@ BIR_MARTALIK_TUZATISH = [
     ("zavod3", "2026-09-07 02:40:05", "BOOT", 197.8959, "2026-09-06 21:31:44"),
     ("zavod3", "2026-09-07 02:40:05", "OFF",  197.8959, "2026-09-06 21:31:44"),
     ("zavod3", "2026-09-07 02:40:05", "ON",   197.8964, "2026-09-06 21:31:50"),
+    # 2026-12-16 zavod2: internetsiz qayta yuklanishlarda soat yo'qolib, voqealar
+    # keyingi yoqilish boshlangan payt (13:47) bilan ketgan. Haqiqiy vaqt
+    # motosoatdan: YONDI ~11:45; qayta yuklanishlar aloqasizlikdan 30 va 90
+    # daqiqa keyin (OFFLINE_REBOOT_S), 11:42 dan.
+    ("zavod2", "2026-12-16 13:47:01", "ON",   1134.7255, "2026-12-16 11:45:00"),
+    ("zavod2", "2026-12-16 13:47:01", "BOOT", 1135.1555, "2026-12-16 12:12:30"),
+    ("zavod2", "2026-12-16 13:47:06", "BOOT", 1136.1550, "2026-12-16 13:12:30"),
 ]
 
 # --- zavod1 ESP32 almashtirildi (2026-11-10) ---
