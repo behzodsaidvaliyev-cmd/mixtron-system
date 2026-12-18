@@ -75,7 +75,7 @@ MQTT_TOPIC = DEVICE + "/data"
 MQTT_EVENTS_TOPIC = DEVICE + "/events"   # ishlatilmaydi (zavod kodi bilan moslik uchun)
 MQTT_COMMAND_TOPIC = DEVICE + "/command"
 MQTT_REPLY_TOPIC = DEVICE + "/reply"     # masofaviy buyruqlarga javob (logger bu topic'ni o'qimaydi)
-FW_VERSION = "3.4"                       # masofadan ko'rinadi (STATUS)
+FW_VERSION = "3.7"                       # masofadan ko'rinadi (STATUS)
 WIFI_EXTRA_FILE = "wifi_extra.json"      # zaxira WiFi tarmoqlari [[ssid, parol], ...]
 WIFI_EXTRA_MAX = 5
 UPD_PENDING_FILE = "upd_pending.txt"     # tasdiqlanmagan kod yangilanishi (yuklovchi app.py ham o'qiydi)
@@ -923,6 +923,7 @@ class WSStream:
     def __init__(self, tls):
         self.raw = tls          # net_write_ready() poll() ni shu soketga qiladi
         self._buf = b""
+        self._pend = b""        # yozish paytida soketdan o'qilgan, hali ishlanmagan baytlar
         self._nb = False
 
     def setblocking(self, flag):
@@ -950,6 +951,16 @@ class WSStream:
         while len(mv):
             n = self.raw.write(mv)
             if n is None or n == 0:          # hozir yozib bo'lmaydi (yoki handshake)
+                # TLS yozish kiruvchi yozuvni (masalan TLS 1.3 sessiya chiptasi)
+                # o'qishni kutib qolishi mumkin: kelgan baytlar o'qib olinadi
+                # va keyin _rx() ga beriladi. Aks holda 15 s da "vaqt tugadi".
+                try:
+                    d = self.raw.read(512)
+                except OSError:
+                    d = None
+                if d:
+                    self._pend += d
+                    continue
                 self._wait(select.POLLOUT, t0)
                 continue
             mv = mv[n:]
@@ -972,7 +983,11 @@ class WSStream:
         return len(data)
 
     def _rx(self, n):
-        out = b""
+        if self._pend:
+            out = self._pend[:n]
+            self._pend = self._pend[n:]
+        else:
+            out = b""
         t0 = time.ticks_ms()
         while len(out) < n:
             b = self.raw.read(n - len(out))
@@ -1013,7 +1028,7 @@ class WSStream:
 
     def read(self, n):
         if self._nb and not self._buf:
-            if not self._readable():
+            if not self._pend and not self._readable():
                 return None
             # Kelgan ramka ping/pong bo'lishi mumkin - unda MQTT ma'lumoti yo'q.
             # Keyingisini kutib qolmaymiz: aks holda 15 s timeout -> xato ->
@@ -1705,7 +1720,7 @@ def _reply(text):
 
 
 def _name_ok(name):
-    if name == "sahifa.html":
+    if name in ("sahifa.html", "app.py"):
         return True
     return (len(name) == 6 and name[0] == "q" and name.endswith(".py")
             and name[1:3].isdigit())
@@ -1767,19 +1782,41 @@ def _wifi_info():
 
 def _reply_status():
     ssid, rssi, ip = _wifi_info()
-    _reply("STATUS|{}|fw={}|up={}|mem={}|ssid={}|rssi={}|ip={}|masofa={}|navbat={}|upd={}|cfg={}/{}/{}|broker={}".format(
+    _reply("STATUS|{}|fw={}|up={}|mem={}|ssid={}|rssi={}|ip={}|masofa={}|navbat={}|upd={}|cfg={}/{}/{}|broker={}|ldr={}".format(
         DEVICE, FW_VERSION, uptime_s(), gc.mem_free(), ssid, rssi, ip, _last_dist,
         _queue_line_count(), "kutilmoqda" if _exists(UPD_PENDING_FILE) else "yoq",
-        sozlama["sensor_sm"], sozlama["litr_sm"], sozlama["sigim"], _broker_idx))
+        sozlama["sensor_sm"], sozlama["litr_sm"], sozlama["sigim"], _broker_idx,
+        _loader_name()))
+
+
+def fallback_loader_check():
+    """Asosiy app.py xato berib, kod main.py zaxirasi (app_prev.py) orqali
+    ishga tushgan bo'lsa va yangilanish tasdiqlanmagan bo'lsa - darhol orqaga
+    qaytariladi (aks holda 180 s da buzuq app.py "barqaror" deb qolardi)."""
+    if _loader_name() == "app_prev" and _exists(UPD_PENDING_FILE):
+        print("[UPD] app.py ishlamadi (zaxira yuklovchi) - ESKI VERSIYA qaytarilmoqda")
+        with open(UPD_PENDING_FILE) as f:
+            lines = f.read().split("\n")
+        lines[0] = "99"
+        _atomic_write(UPD_PENDING_FILE, "\n".join(lines))
+        time.sleep(1)
+        machine.reset()
 
 
 def confirm_update_stable():
     """Yangi kod yetarli vaqt ishladi: eski nusxalar (.bak) va belgi o'chiriladi."""
     if not _exists(UPD_PENDING_FILE):
         return
+    if _loader_name() != "app":
+        print("[UPD] zaxira yuklovchida - tasdiqlanmaydi")
+        return
     try:
         with open(UPD_PENDING_FILE) as f:
             lines = f.read().split("\n")
+        # "0" = COMMIT shu yoqilishda qilingan, yangi kod hali ishga tushmagan
+        # (qayta yuklanish kutilmoqda). Uni tasdiqlab bo'lmaydi (18.12 xato).
+        if lines[0].strip() == "0":
+            return
         for ln in lines[1:]:
             if len(ln) > 2:
                 _safe_remove(ln[2:] + ".bak")
@@ -1882,8 +1919,15 @@ def _cmd_crc(rest):
     _reply("CRC|" + ",".join(out))
 
 
+_put_crc = 0
+_put_size = 0
+
+
 def _cmd_put(rest):
-    global _put_name, _put_next, _put_ts
+    # CRC/hajm bo'laklar kelayotganda RAM'da hisoblanadi: PUTDONE oldidan
+    # faylni qayta o'qish MicroPython heap'ini IDF hisobidan kengaytirib,
+    # keyingi TLS yozishni qotirardi (18.12 sinov).
+    global _put_name, _put_next, _put_ts, _put_crc, _put_size
     fn, idx, n, b64 = rest.split("|", 3)
     idx = int(idx)
     n = int(n)
@@ -1898,6 +1942,8 @@ def _cmd_put(rest):
             pass
         _put_name = fn
         _put_next = 0
+        _put_crc = 0
+        _put_size = 0
     if fn != _put_name or idx > _put_next:
         _reply("NAK|{}|{}".format(fn, _put_next if fn == _put_name else 0))
         return
@@ -1905,13 +1951,18 @@ def _cmd_put(rest):
         _reply("ACK|{}|{}".format(fn, idx))
         return
     data = binascii.a2b_base64(b64)
+    b64 = rest = None
     with open(tmp, "ab") as f:
         f.write(data)
+    _put_crc = binascii.crc32(data, _put_crc)
+    _put_size += len(data)
+    data = None
+    gc.collect()
     _put_next += 1
     _put_ts = uptime_s()
     if idx >= n - 1:
         _put_name = None
-        _reply("PUTDONE|{}|{}|{:08x}".format(fn, os.stat(tmp)[6], _file_crc(tmp)))
+        _reply("PUTDONE|{}|{}|{:08x}".format(fn, _put_size, _put_crc & 0xFFFFFFFF))
     else:
         _reply("ACK|{}|{}".format(fn, idx))
 
@@ -1937,11 +1988,27 @@ def _commit_plan(fl):
     return plan, yangilar
 
 
+APP_PREV = "app_prev.py"     # main.py app.py ishga tushmasa shuni import qiladi
+
+
+def _loader_name():
+    """Kod qaysi yuklovchi ichida ishlayapti: "app" (asosiy) yoki
+    "app_prev" (main.py zaxirasi - asosiy app.py xato bergan)."""
+    return globals().get("__name__", "?")
+
+
 def _cmd_commit(rest):
     global _put_name
     if _exists(UPD_PENDING_FILE):
         raise ValueError("oldingi yangilanish hali tasdiqlanmagan")
     plan, yangilar = _commit_plan([x for x in rest.split(",") if x])
+    if "R app.py" in plan:
+        if _loader_name() != "app":
+            raise ValueError("zaxira yuklovchida ishlayapti - app.py yangilanmaydi")
+        # Ishlayotgan yuklovchi main.py zaxirasi bo'lib qoladi: yangi app.py
+        # import paytida xato bersa, main.py app_prev.py ni ishga tushiradi va
+        # u (har qanday yuklovchi kabi) .bak dan app.py ni qaytaradi.
+        _copy_file("app.py", APP_PREV)
     # Belgi AVVAL yoziladi: o'rtada quvvat o'chsa ham yuklovchi tiklay oladi
     _atomic_write(UPD_PENDING_FILE, "0\n" + "\n".join(plan) + "\n")
     for ln in plan:
@@ -2096,6 +2163,7 @@ def main():
         return
 
     handle_ota_rollback()
+    fallback_loader_check()
 
     wdt = WDT(timeout=WDT_TIMEOUT_MS)
     print("[BOOT] WDT yoqildi ({} ms)".format(WDT_TIMEOUT_MS))

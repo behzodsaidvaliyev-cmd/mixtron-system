@@ -130,7 +130,7 @@ while True:
     _ldl = None
     gc.collect()
     _ldi += 1
-print("[YUKLOVCHI] {} qism yuklandi, bo'sh RAM: {}".format(_ldi - 1, gc.mem_free()))
+print("[YUKLOVCHI] v2 ({}): {} qism yuklandi, bo'sh RAM: {}".format(__name__, _ldi - 1, gc.mem_free()))
 try:
     import esp32
     import machine

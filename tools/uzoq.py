@@ -232,6 +232,17 @@ class Boshqaruv:
             subprocess.run([sys.executable, os.path.join(ROOT, "tools", "qism_yasash.py")],
                            check=True, stdout=subprocess.DEVNULL)
         fayllar = sorted(f for f in os.listdir(QISMLAR) if re.fullmatch(r"q\d\d\.py", f)) + ["sahifa.html"]
+        # Oldingi uzilgan yuborishdan qolgan .new fayllar o'chiriladi: aks holda
+        # COMMIT ularni ham (chala bo'lsa ham) yangi fayl deb qo'llaydi (18.12).
+        try:
+            self.buyruq("ABORT", ok="OK|ABORT", timeout=15, urinish=2)
+        except Xato:
+            if self.serial:
+                raise
+            print("ABORT javobi kelmadi - plata qayta ulanishini kutyapman...")
+            if not self.online_kut(300, time.time() - 1):
+                raise
+            self.buyruq("ABORT", ok="OK|ABORT", timeout=15, urinish=2)
         local = {f: zlib.crc32(open(os.path.join(QISMLAR, f), "rb").read()) & 0xFFFFFFFF for f in fayllar}
         beri = time.time()
         try:
@@ -248,6 +259,17 @@ class Boshqaruv:
             k, _, v = item.partition(":")
             qurilmada[k] = v
         ozgargan = [f for f in fayllar if qurilmada.get(f) != "{:08x}".format(local[f])]
+        # Yuklovchi (app.py) alohida so'raladi: 3.5 dan eski kod uni qabul
+        # qilmaydi (CRC so'rovi xato beradi) - shunda u o'tkazib yuboriladi.
+        app_crc = zlib.crc32(open(os.path.join(QISMLAR, "app.py"), "rb").read()) & 0xFFFFFFFF
+        try:
+            ra = self.buyruq("CRC", "app.py", ok="CRC|", timeout=10, urinish=1)
+            if ra.split("|", 1)[1].partition(":")[2] != "{:08x}".format(app_crc):
+                fayllar.append("app.py")
+                local["app.py"] = app_crc
+                ozgargan.append("app.py")
+        except Xato:
+            print("Qurilma app.py yangilashni qo'llamaydi (3.5 dan eski kod) - yuklovchi o'tkazildi.")
         yoq = [k for k in qurilmada if k not in fayllar]
         if not ozgargan:
             print("Kod bir xil - yangilanish kerak emas.")
