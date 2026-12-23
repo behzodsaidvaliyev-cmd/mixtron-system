@@ -75,7 +75,7 @@ MQTT_TOPIC = DEVICE + "/data"
 MQTT_EVENTS_TOPIC = DEVICE + "/events"   # ishlatilmaydi (zavod kodi bilan moslik uchun)
 MQTT_COMMAND_TOPIC = DEVICE + "/command"
 MQTT_REPLY_TOPIC = DEVICE + "/reply"     # masofaviy buyruqlarga javob (logger bu topic'ni o'qimaydi)
-FW_VERSION = "3.7"                       # masofadan ko'rinadi (STATUS)
+FW_VERSION = "3.8"                       # masofadan ko'rinadi (STATUS)
 WIFI_EXTRA_FILE = "wifi_extra.json"      # zaxira WiFi tarmoqlari [[ssid, parol], ...]
 WIFI_EXTRA_MAX = 5
 UPD_PENDING_FILE = "upd_pending.txt"     # tasdiqlanmagan kod yangilanishi (yuklovchi app.py ham o'qiydi)
@@ -934,12 +934,15 @@ class WSStream:
     def settimeout(self, t):
         pass                    # TLS soketi bloklanmaydigan; muddat _wait() da
 
+    _zw = 0
+
     def _wait(self, ev, t0):
         """TLS soketi BLOKLANMAYDIGAN: har o'qish/yozish (va handshake) eng
         ko'pi WS_IO_TIMEOUT_MS kutadi. Bloklanadigan TLS chaqiruvi zaif
         WiFi'da ESP32'da abadiy qotib qolardi (17.12 sinov: handshake, ping,
         PUT paytida) - soket vaqt chegarasi TLS'ga ta'sir qilmaydi."""
         if time.ticks_diff(time.ticks_ms(), t0) > WS_IO_TIMEOUT_MS:
+            print("[MQTT] ws vaqt tugadi: ev", ev, "bo'sh yozish", self._zw, "|", _dg())
             raise OSError("ws: vaqt tugadi")
         p = select.poll()
         p.register(self.raw, ev)
@@ -950,7 +953,8 @@ class WSStream:
         t0 = time.ticks_ms()
         while len(mv):
             n = self.raw.write(mv)
-            if n is None or n == 0:          # hozir yozib bo'lmaydi (yoki handshake)
+            if n is None or n == 0:
+                self._zw += 1          # hozir yozib bo'lmaydi (yoki handshake)
                 # TLS yozish kiruvchi yozuvni (masalan TLS 1.3 sessiya chiptasi)
                 # o'qishni kutib qolishi mumkin: kelgan baytlar o'qib olinadi
                 # va keyin _rx() ga beriladi. Aks holda 15 s da "vaqt tugadi".
@@ -1171,6 +1175,14 @@ def publish_event(client, out):
         client.publish(MQTT_EVENTS_TOPIC, out)
 
 
+def _dg():
+    try:
+        h = esp32.idf_heap_info(esp32.HEAP_DATA)
+        return "idf {}/{} py bo'sh {}".format(sum(x[1] for x in h), max(x[2] for x in h), gc.mem_free())
+    except Exception as e:
+        return str(e)
+
+
 def _idf_big():
     """IDF heap'dagi eng katta bo'sh blok: TLS handshake shu yerdan oladi."""
     try:
@@ -1248,7 +1260,7 @@ def _mqtt_connect_to(host, port):
     client.subscribe(MQTT_COMMAND_TOPIC)
     restore_socket_timeout(client)
     _safe_remove(TLS_REBOOTS_FILE)
-    print("[MQTT] ulandi:", host, "| idf katta", _idf_big(), "py band", gc.mem_alloc())
+    print("[MQTT] ulandi:", host, "|", _dg())
     _reply("ONLINE|{}|fw={}|up={}".format(DEVICE, FW_VERSION, uptime_s()))
     return client
 
@@ -2156,6 +2168,41 @@ def boot_safe_window():
 # MAIN
 # ---------------------------------------------------------------------------
 
+_HEAP_PIN = None
+HEAP_IDF_KEEP = 50000   # WiFi (~7 KB) + TLS (~34 KB) + yozish zaxirasi uchun IDF
+
+
+def pin_heap_area():
+    """MicroPython heap'i ikki bo'lakdan iborat: doimiy 56 KB (kod bilan deyarli
+    to'la) va IDF xotirasidan olingan qo'shimcha bo'lak. Qo'shimcha bo'lak
+    bo'shab qolsa GC uni IDF'ga qaytaradi, keyingi kattaroq xabarda esa
+    qaytadan oladi - bu safar TLS ulanishidan keyin qolgan ENG KATTA IDF
+    blokini (~55 KB) yutib, TLS yozishga ~1 KB qoldiradi: javob 15 s qotadi va
+    plata qayta yonadi (21.12 sinov: har PUT ning birinchi bo'lagi). Shu
+    sabab qo'shimcha bo'lakka TLS'dan OLDIN doimiy obyekt qo'yiladi - u hech
+    qachon bo'shamaydi va qayta olinmaydi."""
+    global _HEAP_PIN
+    gc.collect()
+    print("[BOOT] heap oldin |", _dg())
+    # Qo'shimcha bo'lak hajmi = eng katta bo'sh IDF blok (yoki heap hajmi).
+    # Uni cheklash uchun WiFi+TLS ga kerakli IDF vaqtincha sensor UART'ining
+    # qabul buferi sifatida band qilinadi, bo'lak olingach bo'shatiladi.
+    bal = False
+    if _idf_big() > HEAP_IDF_KEEP + 20000:
+        try:
+            _uart.init(baudrate=SENSOR_BAUD, bits=8, parity=None, stop=1,
+                       rx=SENSOR_RX_PIN, tx=SENSOR_UART_TX_PIN, rxbuf=HEAP_IDF_KEEP)
+            bal = True
+        except Exception as e:
+            print("[BOOT] ballast xato:", e)
+    _HEAP_PIN = bytearray(4096)     # 56 KB bo'lakda 4 KB uzluksiz joy yo'q
+    if bal:
+        _uart.init(baudrate=SENSOR_BAUD, bits=8, parity=None, stop=1,
+                   rx=SENSOR_RX_PIN, tx=SENSOR_UART_TX_PIN, rxbuf=256)
+    gc.collect()
+    print("[BOOT] heap qoziqlandi |", _dg())
+
+
 def main():
     global wdt, _last_dist, _cfg_dirty, _wifi_reapply, _put_name, _wifi_fails
 
@@ -2164,6 +2211,7 @@ def main():
 
     handle_ota_rollback()
     fallback_loader_check()
+    pin_heap_area()
 
     wdt = WDT(timeout=WDT_TIMEOUT_MS)
     print("[BOOT] WDT yoqildi ({} ms)".format(WDT_TIMEOUT_MS))

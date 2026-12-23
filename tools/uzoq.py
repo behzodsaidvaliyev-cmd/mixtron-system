@@ -374,7 +374,7 @@ def main():
         b = Boshqaruv(tr, pin, bool(a.serial))
         b.build = not a.build_yoq
         c, x = a.buyruq, a.args
-        bolak = a.bolak or (150 if a.serial else 600)   # 1500 da plata qotgan (17.12)
+        bolak = a.bolak or (150 if a.serial else 1500)   # 21.12: heap tuzatishidan keyin 1500 barqaror
         if c == "holat":
             b.holat()
         elif c == "skan":

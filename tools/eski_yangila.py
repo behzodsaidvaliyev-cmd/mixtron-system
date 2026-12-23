@@ -5,6 +5,16 @@ bo'lak bilan to'qnashsa TLS yozish qotadi -> WDT 120 s. Bu skript:
   - bo'lakni faqat ping oynasidan uzoqda yuboradi (plata uptime'idan hisoblab);
   - plata qayta yonsa ONLINE ni kutib davom etadi;
   - tayyor .new fayllarni (CRC mos) qayta yubormaydi.
+
+0-bosqich (ko'prik, 21.12): avval kichik esp32_solyarka/eski_kopru/q11.py
+yuboriladi va COMMIT qilinadi. 3.0 yuklovchisi uni q10 dan keyin yuklaydi va
+u heap'ni WiFi/TLS dan oldin qoziqlaydi (3.8 dagi tuzatish). Ko'priksiz 3.0 da
+deyarli har faylda TLS qotib plata qayta yonadi (bitta o'tish 30-50+ daqiqa);
+ko'prik bilan bo'laklar 7-11 s da o'tadi. Faqat 10 qismli 3.0 uchun.
+q11.py da izoh yo'q (izoh ham kompilyatsiya qilinib heap'ni kengaytiradi). Heap
+ko'prikdan oldin kengayib ulgursa (~4 dan 1-2), q11 platani 8 martagacha qayta
+yuklaydi (RTC K1..K8) va upd_pending hisobini qaytaradi - aks holda 3.0
+yuklovchisi 3 yonishdan keyin ko'prikni bekor qiladi (22.12 da shunday bo'lgan).
 Ishlatish: python tools/eski_yangila.py QURILMA PAPKA 0 1500  (holat: tools/ey_holat.json)
 """
 import os, re, sys, time, json, zlib, base64
@@ -93,6 +103,61 @@ def fayl_yubor(nom, data):
     return r
 
 
+KOPRU = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "esp32_solyarka", "eski_kopru", "q11.py")
+ESKI_QISMLAR = 10
+
+
+def upd_holat():
+    r = b.buyruq("STATUS", ok="STATUS|", timeout=20, urinish=2)
+    m = re.search(r"\|upd=([^|]+)", r)
+    return m.group(1) if m else "?"
+
+
+def kopru(tayyor, saqla, t0):
+    """0-bosqich: q11.py ko'prigini o'rnatadi va tasdiqlanishini kutadi."""
+    if tayyor.get("_kopru") == "ok":
+        return
+    data = open(KOPRU, "rb").read()
+    crc = "{:08x}".format(zlib.crc32(data) & 0xFFFFFFFF)
+    royxat = ",".join("q%02d.py" % i for i in range(1, ESKI_QISMLAR + 2))
+    while tayyor.get("_kopru") != "commit":
+        try:
+            r = fayl_yubor("q11.py", data)
+            if not r.startswith("PUTDONE|") or r.split("|")[3] != crc:
+                raise uzoq.Xato("q11.py: PUTDONE mos emas ({})".format(r))
+            log("ko'prik yuborildi ({:.0f} s). COMMIT...".format(time.time() - t0))
+            try:
+                b.buyruq("COMMIT", royxat, ok="OK|COMMIT", urinish=1, timeout=25)
+            except uzoq.Xato:
+                # javob yo'qolgan bo'lishi mumkin: plata qaytgach upd= dan bilamiz
+                if not onlayn_kut(time.time() - 1):
+                    sys.exit("plata 25 daqiqada qaytmadi")
+                if upd_holat() in ("yoq", "?"):
+                    raise
+            tayyor["_kopru"] = "commit"
+            saqla()
+        except uzoq.Xato as e:
+            log("XATO (ko'prik):", e, "- plata qayta ulanishini kutyapman")
+            if not onlayn_kut(time.time() - 1):
+                sys.exit("plata 25 daqiqada qaytmadi")
+    # qayta yonish + 180 s tasdiq (eski kod upd_pending ni shunda o'chiradi)
+    t_end = time.time() + 900
+    time.sleep(60)
+    while time.time() < t_end:
+        try:
+            u = upd_holat()
+            log("ko'prik tasdig'i: upd =", u)
+            if u == "yoq":
+                tayyor["_kopru"] = "ok"
+                saqla()
+                log("ko'prik o'rnatildi ({:.0f} s)".format(time.time() - t0))
+                return
+        except uzoq.Xato as e:
+            log("holat o'qilmadi:", e)
+        time.sleep(30)
+    sys.exit("ko'prik 15 daqiqada tasdiqlanmadi")
+
+
 def main():
     # Eski kodda CRC/STATUS so'rovi (fayllarni o'qish) TLS xotirasini yeydi va
     # keyingi javob qotadi -> faqat PUT yuboriladi. Tayyor fayllar PUTDONE dan
@@ -103,6 +168,7 @@ def main():
     local = {f: open(os.path.join(uzoq.QISMLAR, f), "rb").read() for f in fayllar}
     lcrc = {f: "{:08x}".format(zlib.crc32(d) & 0xFFFFFFFF) for f, d in local.items()}
     tayyor = json.load(open(holat_f)) if os.path.exists(holat_f) else {}
+    kopru(tayyor, lambda: json.dump(tayyor, open(holat_f, "w")), t0)
     qayta_yonish = 0
     while True:
         kerak = [f for f in fayllar if tayyor.get(f) != lcrc[f] and f not in SKIP]
