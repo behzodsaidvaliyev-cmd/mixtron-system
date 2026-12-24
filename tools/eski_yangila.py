@@ -16,15 +16,16 @@ ko'prikdan oldin kengayib ulgursa (~4 dan 1-2), q11 platani 8 martagacha qayta
 yuklaydi (RTC K1..K8) va upd_pending hisobini qaytaradi - aks holda 3.0
 yuklovchisi 3 yonishdan keyin ko'prikni bekor qiladi (22.12 da shunday bo'lgan).
 Ishlatish: python tools/eski_yangila.py QURILMA PAPKA 0 1500  (holat: tools/ey_holat_<QURILMA>.json)
+Tugagach albatta: python tools/uzoq.py -q QURILMA --papka PAPKA yangila  (app.py yuklovchisi va sahifa.html)
 """
-import os, re, sys, time, json, zlib, base64
+import os, re, sys, time, json, zlib, base64, subprocess
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import uzoq  # noqa
 
 QUR, PAPKA = sys.argv[1], sys.argv[2]
 FAZA = float(sys.argv[3]) if len(sys.argv) > 3 else 10.0   # ping uptime % 20 da qayerda
-SKIP = {"sahifa.html"}   # platadagi bilan bir xil
+SKIP = {"sahifa.html"}   # eski sahifa yangi kod bilan ham ishlaydi, yangisini "uzoq yangila" yuboradi
 BOLAK = int(sys.argv[4]) if len(sys.argv) > 4 else 600
 XAVF_OLDIN, XAVF_KEYIN = 0.0, 0.0      # ping atrofidagi taqiqlangan oyna (s)
 
@@ -172,11 +173,36 @@ def kopru(tayyor, saqla, t0):
     sys.exit("ko'prik 15 daqiqada tasdiqlanmadi")
 
 
+def oldingilar(fayllar, hajm):
+    """OLDINGI ishga tushirishda yuborilgan fayllardan platada qolmaganlari.
+    3.0 COMMIT yo'q .new faylni JIM o'tkazib yuboradi - aralash kod qolardi,
+    shuning uchun holat fayliga ishonmay platadan so'raladi. Shu ishga
+    tushirishda yuborilganlar PUTDONE CRC bilan tasdiqlangan, so'ralmaydi.
+    LS javobi uzun: 3.0 da shu yozishda TLS qotib, plata qayta yonishi mumkin.
+    Shu sabab ko'pi bilan 2 marta; javob bo'lmasa hammasi qayta yuboriladi
+    (ilgari LS javobsiz qolsa dastur abadiy aylanardi, 24.12)."""
+    for _ in range(2):
+        try:
+            r = b.buyruq("LS", ok="LS|", timeout=30, urinish=1)
+            bor = dict(x.rpartition(":")[::2] for x in r.split("|", 1)[1].split(","))
+            return [f for f in fayllar if bor.get(f + ".new") != str(hajm[f])]
+        except uzoq.Xato as e:
+            log("fayllar ro'yxati olinmadi:", e, "- plata qayta ulanishini kutyapman")
+            if not onlayn_kut(time.time() - 1):
+                sys.exit("plata 25 daqiqada qaytmadi")
+    return fayllar
+
+
 def main():
     # Eski kodda CRC/STATUS so'rovi (fayllarni o'qish) TLS xotirasini yeydi va
     # keyingi javob qotadi -> faqat PUT yuboriladi. Tayyor fayllar PUTDONE dan
     # lokal holat fayliga yoziladi (.new platada qayta yonishda saqlanadi).
     t0 = time.time()
+    # Qismlar DOIM hozirgi main.py dan yig'iladi ("uzoq yangila" kabi): aks holda
+    # papkada qolib ketgan eski yig'ma zavod platasiga ketishi mumkin edi.
+    log("qismlar yig'ilmoqda...")
+    subprocess.run([sys.executable, os.path.join(uzoq.ROOT, "tools", "qism_yasash.py")],
+                   check=True, stdout=subprocess.DEVNULL)
     # Holat har plata uchun ALOHIDA fayl (Codex #07): umumiy fayl bo'lsa,
     # 1-platadan keyin 2-platada ko'prik va fayllar "tayyor" deb tashlab
     # ketilardi. Ichida yuborilayotgan to'plam izi ham bor: kod o'zgargan
@@ -193,6 +219,12 @@ def main():
         tayyor = {"_qur": QUR, "_iz": iz}
     kopru(tayyor, lambda: json.dump(tayyor, open(holat_f, "w")), t0)
     qayta_yonish = 0
+    eski = [f for f in fayllar if tayyor.get(f) == lcrc[f]]
+    if eski:
+        yoq = oldingilar(eski, {f: len(local[f]) for f in eski})
+        log("oldin yuborilgan {} ta fayldan qayta yuboriladi: {}".format(len(eski), ", ".join(yoq) or "yo'q"))
+        for f in yoq:
+            tayyor.pop(f, None)
     while True:
         kerak = [f for f in fayllar if tayyor.get(f) != lcrc[f] and f not in SKIP]
         log("qolgan fayllar:", ", ".join(kerak) or "yo'q")
@@ -204,16 +236,6 @@ def main():
                 tayyor[f] = lcrc[f]
                 json.dump(tayyor, open(holat_f, "w"))
                 log("  tayyor:", f, "({:.0f} s)".format(time.time() - t0))
-            # 3.0 COMMIT yo'q .new faylni JIM o'tkazib yuboradi - aralash kod
-            # qolardi. Shuning uchun holat fayliga ishonmay, platadan so'raymiz.
-            r = b.buyruq("LS", ok="LS|", timeout=20)
-            bor = dict(x.rpartition(":")[::2] for x in r.split("|", 1)[1].split(","))
-            yoq = [f for f in fayllar if f not in SKIP and bor.get(f + ".new") != str(len(local[f]))]
-            if yoq:
-                log("platada yo'q yoki chala, qayta yuboriladi:", ", ".join(yoq))
-                for f in yoq:
-                    tayyor.pop(f, None)
-                continue
             break
         except uzoq.Xato as e:
             qayta_yonish += 1
@@ -235,5 +257,6 @@ def main():
         sys.exit("YAKUNIY TEKSHIRUV O'TMADI: {}".format(e))
     os.remove(holat_f)
     log("jami {:.0f} s".format(time.time() - t0))
+    log('OXIRGI QADAM (yangi yuklovchi va telefon sahifasi): python tools/uzoq.py -q {} --papka "{}" yangila'.format(QUR, PAPKA))
 
 main()

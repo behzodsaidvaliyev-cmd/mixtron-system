@@ -59,7 +59,7 @@ if(r.litr==null){st('var(--bad)','Datchik javob bermayapti');['lt','pc','sh','ms
 $('lt').textContent=r.litr.toLocaleString('ru-RU');$('pc').textContent=r.foiz+'%';$('sh').textContent=r.sath;$('ms').textContent=r.masofa;
 const h=Math.max(0,Math.min(1,r.foiz/100))*232;$('fl').setAttribute('y',258-h);$('fl').setAttribute('height',h);
 st('var(--ok)',r.yosh<10?'Jonli':'Jonli \u00b7 '+r.yosh+' s oldin')}catch(e){st('var(--bad)',"Qurilma bilan aloqa yo'q")}}
-async function sv(){const q=['s1','s2','s3','pn'].map((i,k)=>['sensor','litr','sigim','pin'][k]+'='+encodeURIComponent($(i).value)).join('&');
+async function sv(){const q=['s1','s2','s3','pn'].map((i,k)=>['sensor','litr','sigim','pin'][k]+'='+encodeURIComponent(k<3?$(i).value.replace(',','.'):$(i).value)).join('&');
 $('msg').textContent='Saqlanmoqda...';try{const r=await(await fetch('/set?'+q,{cache:'no-store'})).json();
 $('msg').textContent=r.ok?"Saqlandi. Saytga ham yuboriladi.":r.xato;$('msg').style.color=r.ok?'var(--ok)':'var(--bad)';if(r.ok){$('pn').value='';tol=0;tk()}}catch(e){$('msg').textContent="Qurilma bilan aloqa yo'q"}}
 tk();setInterval(tk,2000);

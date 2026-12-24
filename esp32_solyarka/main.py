@@ -72,9 +72,7 @@ BROKER_SWITCH_AFTER_FAILS = 3
 PRIMARY_RETRY_S = 1800
 MQTT_KEEPALIVE = 60
 MQTT_TOPIC = DEVICE + "/data"
-MQTT_EVENTS_TOPIC = DEVICE + "/events"   # ishlatilmaydi (zavod kodi bilan moslik uchun)
 MQTT_COMMAND_TOPIC = DEVICE + "/command"
-MQTT_REPLY_TOPIC = DEVICE + "/reply"     # masofaviy buyruqlarga javob (logger bu topic'ni o'qimaydi)
 FW_VERSION = "3.9"                       # masofadan ko'rinadi (STATUS)
 WIFI_EXTRA_FILE = "wifi_extra.json"      # zaxira WiFi tarmoqlari [[ssid, parol], ...]
 WIFI_EXTRA_MAX = 5
@@ -196,9 +194,9 @@ try:
 except Exception:
     pass
 try:
-    import usocket as _usocket
-    if _usocket is not socket:
-        _install_socket_timeout(_usocket)
+    import usocket
+    if usocket is not socket:
+        _install_socket_timeout(usocket)
 except Exception:
     pass
 
@@ -272,6 +270,7 @@ def load_wifi_config():
 
 def set_wifi(ssid, password):
     _atomic_write(WIFI_CONFIG_FILE, ujson.dumps({"ssid": ssid, "password": password}))
+    _safe_remove(OFFLINE_REBOOTS_FILE)      # wifi_begin() aynan shu yangi tarmoqdan boshlasin
 
 
 def _read_wifi_extra():
@@ -379,12 +378,13 @@ def _copy_file(src, dst):
     _replace(tmp, dst)
 
 
-def _read_float(path, default):
+def _read_int(path):
+    """Fayldagi butun son; fayl yo'q yoki buzilgan bo'lsa 0."""
     try:
         with open(path) as f:
-            return float(f.read().strip())
+            return int(f.read().strip())
     except (OSError, ValueError):
-        return default
+        return 0
 
 # Konfig buzilgan/yo'q bo'lsa ham dastur ISHGA TUSHISHI kerak (zavod kodidagidek).
 CONFIG_OK = True
@@ -395,7 +395,7 @@ except Exception as _e:
     MQTT_BROKER, MQTT_USER, MQTT_PASSWORD = "", "", ""
     print("[CONFIG] mqtt_config.json o'qilmadi:", _e)
 
-MQTT_CLIENT_ID = "esp32-" + DEVICE + "-" + "".join("{:02x}".format(b) for b in machine.unique_id())
+MQTT_CLIENT_ID = "esp32-" + DEVICE + "-" + "".join("{:02x}".format(d) for d in machine.unique_id())
 
 # ---------------------------------------------------------------------------
 # WIFI
@@ -480,8 +480,11 @@ def wifi_begin():
         _wifi_pending = False
         print("[WIFI] saqlangan tarmoq yo'q")
         return False
-    # Ketma-ket muvaffaqiyatsiz urinishlarda navbat bilan keyingi tarmoq sinaladi
-    ssid, password = tarmoqlar[_wifi_fails % len(tarmoqlar)]
+    # Ketma-ket muvaffaqiyatsiz urinishlarda navbat bilan keyingi tarmoq sinaladi.
+    # WiFi bor, lekin internet yo'q bo'lsa plata OFFLINE_REBOOT_S dan keyin qayta
+    # yonadi va shunda ham KEYINGI tarmoqdan boshlaydi: aks holda masofadan
+    # yozilgan internetsiz tarmoqda abadiy qolardi (24.12 simulyatsiyada isbotlangan).
+    ssid, password = tarmoqlar[(_wifi_fails + _read_int(OFFLINE_REBOOTS_FILE)) % len(tarmoqlar)]
     if _wifi_fails and _wifi_fails % WIFI_RADIO_RESET_AFTER_FAILS == 0:
         print("[WIFI] {} marta ulanmadi - Wi-Fi moduli o'chirib-yoqilmoqda".format(_wifi_fails))
         try:
@@ -529,10 +532,7 @@ def wifi_retry_interval():
     """Tarmoq uzoq vaqt yo'q bo'lsa, bekorga urinavermaslik uchun oraliq o'sadi."""
     if _wifi_fails <= 0:
         return WIFI_HEALTH_INTERVAL_S
-    i = _wifi_fails - 1
-    if i >= len(WIFI_RETRY_BACKOFF_S):
-        i = len(WIFI_RETRY_BACKOFF_S) - 1
-    return WIFI_RETRY_BACKOFF_S[i]
+    return WIFI_RETRY_BACKOFF_S[min(_wifi_fails, 3) - 1]
 
 
 def wifi_is_up():
@@ -542,26 +542,36 @@ def wifi_is_up():
         return False
 
 
-time_synced = False
+_soat_ok = 0             # 2 - NTP/HTTP shu yoqilishda tasdiqladi, 1 - tasdiqsiz qabul qilingan
+_vaqt_yangi = False      # soat hozirgina to'g'rilandi - main() taymerlarni tiklasin
 
 
 def time_is_valid():
-    """NTP sozlanmagan bo'lsa, ESP32 vaqti 2000-yildan boshlanadi. Bunday
-    vaqt bilan yozilgan voqealar Railway'da 26 yil xato sana bilan tushadi,
-    hisobotlarni butunlay buzadi. Shu sabab vaqt haqiqiyligi tekshiriladi."""
-    # 2025-01-01 (MicroPython epoch'ida) dan katta bo'lsa - haqiqiy vaqt
-    return time.time() > 789000000
+    """Soatga faqat SHU YOQILISHDA NTP/HTTP tasdiqlagandan keyin ishoniladi.
+    Tok uzilsa ESP32 vaqti 2000-yildan boshlanadi - bu darrov ko'rinadi.
+    Dasturiy qayta yonishda esa soat davom etadi, lekin o'tgan vaqtni kvars
+    emas, ichki RC generator sanaydi (ESP-IDF esp_rtc_get_time_us): 1% xato
+    20 kun ishlagan platada ~5 soat beradi. Ilgari bunday soatga ishonilib,
+    NTP faqat 24 soatdan keyin so'ralardi va shu paytgacha hamma o'lchov
+    noto'g'ri sana bilan ketardi (24.12 simulyatsiyada isbotlangan)."""
+    return _soat_ok
 
 
-_OYLAR = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+def _vaqt_mumkin(t):
+    """2026-07 .. 2036 oralig'idan tashqaridagi vaqt ishonchsiz."""
+    return MIN_VALID_TIME_S <= t + UNIX_EPOCH_OFFSET <= MAX_VALID_TIME_S
+
+
+_OYLAR = "janfebmaraprmayjunjulaugsepoctnovdec"
 
 
 def time_from_http():
     """NTP (UDP 123) to'silgan bo'lsa soatni o'z brokerimiz serverining oddiy
     HTTP (80-port, TLS'siz) javobidagi "Date:" sarlavhasidan oladi.
     WebSocket (101) javobida "Date" YO'Q - 24.12 da jonli tekshirilgan, shuning
-    uchun alohida so'rov yuboriladi. Aniqlik ~1 s."""
-    global time_synced
+    uchun alohida so'rov yuboriladi. Aniqlik ~1 s.
+    Faqat MQTT kamida bir marta ulangan bo'lsa chaqiriladi: internetsiz WiFi'da
+    har DNS so'rovi ~15 s kutadi va har daqiqada o'lchash uchun vaqt qolmasdi."""
     s = None
     try:
         s = socket.socket()
@@ -578,14 +588,13 @@ def time_from_http():
             if ln[:5].lower() != "date:":
                 continue
             p = ln[5:].split()                  # Thu, 24 Dec 2026 10:00:00 GMT
-            y, mon, d = int(p[3]), _OYLAR.index(p[2][:3].lower()) + 1, int(p[1])
+            y, mon, d = int(p[3]), _OYLAR.index(p[2][:3].lower()) // 3 + 1, int(p[1])
             hh, mm, ss = [int(x) for x in p[4].split(":")]
             mp = time.mktime((y, mon, d, hh, mm, ss, 0, 0))
-            if not (MIN_VALID_TIME_S <= mp + UNIX_EPOCH_OFFSET <= MAX_VALID_TIME_S):
+            if not _vaqt_mumkin(mp):
                 print("[TIME] HTTP vaqti ishonchsiz - rad etildi:", ln)
                 return False
             machine.RTC().datetime((y, mon, d, time.localtime(mp)[6], hh, mm, ss, 0))
-            time_synced = True
             print("[TIME] vaqt HTTP orqali olindi (UTC):", time.localtime())
             return True
         print("[TIME] HTTP javobida Date yo'q")
@@ -601,33 +610,32 @@ def time_from_http():
 
 
 def sync_time():
-    """NTP sinxronizatsiyasi. Vaqt SAKRAB ketishi mumkin (2000 -> 2026), shu
-    sabab chaqirgan joy taymerlarni qayta hisoblashi shart (aks holda
-    dt_hours ulkan chiqib, motosoatni butunlay buzib yuboradi)."""
-    global time_synced
+    """NTP sinxronizatsiyasi. Vaqt oldinga ham, ORQAGA ham sakrashi mumkin.
+    main() dagi taymerlar shu soatda yuradi: ular tiklanmasa, soat 30 daqiqa
+    orqaga qaytganda plata 30 daqiqa o'lchamay qo'yardi (24.12 test). Shu
+    sabab bu yerda _vaqt_yangi qo'yiladi, taymerlarni main() tiklaydi."""
+    global _soat_ok, _vaqt_yangi
+    ok = False
     try:
         import ntptime
         from machine import RTC
         rtc = RTC()
         before = rtc.datetime()          # xato vaqt kelsa qaytarish uchun
         ntptime.settime()
-        now_unix = time.time() + UNIX_EPOCH_OFFSET
-        if now_unix < MIN_VALID_TIME_S or now_unix > MAX_VALID_TIME_S:
+        ok = _vaqt_mumkin(time.time())
+        print("[TIME] NTP:", time.localtime(), "" if ok else "ISHONCHSIZ - rad etildi")
+        if not ok:
             # NTP ishonchsiz javob berdi (masalan 2036 aylanishi). Soatni
             # eski holiga qaytaramiz: noto'g'ri vaqt bilan yozilgan voqealar
             # hisobotni buzadi, vaqtsiz voqea esa keyinroq tiklanadi.
-            try:
-                rtc.datetime(before)
-            except Exception:
-                pass
-            print("[TIME] NTP ishonchsiz vaqt qaytardi - rad etildi:", time.localtime())
-            return time_from_http()
-        time_synced = True
-        print("[TIME] NTP sozlandi (UTC):", time.localtime())
-        return True
+            rtc.datetime(before)
     except Exception as e:
         print("[TIME] NTP xato:", e)
-        return time_from_http()
+    ok = ok or _mqtt_ok_once and time_from_http()
+    if ok:
+        _soat_ok = 2
+        _vaqt_yangi = True
+    return ok
 
 
 def _decode_ssid(raw):
@@ -662,7 +670,7 @@ def scan_wifi():
 # Bitta kadrga ishonilmaydi: SAMPLE_WINDOW_MS ichidagi kadrlar medianasi =
 # namuna; daqiqadagi ~30 namunaning medianasi yuboriladi.
 
-_mode = Pin(SENSOR_MODE_PIN, Pin.OUT, value=1)   # 1 = ishlov berilgan qiymat
+Pin(SENSOR_MODE_PIN, Pin.OUT, value=1)           # 1 = ishlov berilgan qiymat
 _uart = UART(SENSOR_UART_ID, baudrate=SENSOR_BAUD, bits=8, parity=None, stop=1,
              rx=SENSOR_RX_PIN, tx=SENSOR_UART_TX_PIN, rxbuf=256)
 
@@ -1097,11 +1105,21 @@ class WSStream:
         return out
 
     def close(self):
-        try:
-            self._frame_out(0x88, b"")
-        except Exception:
-            pass
-        self.raw.close()
+        self.raw.close()        # xayrlashuv ramkasisiz - sababi mqtt_close() da
+
+
+class TLSStream(WSStream):
+    """Zaxira broker (8883) uchun: o'sha vaqt chegarasi, faqat ramkasiz. Ilgari
+    u yerda TLS bloklanadigan edi, shuning uchun o'lchov tasdiqsiz (QoS 0)
+    yuborilardi: aloqa javobsiz qolsa, 30 daqiqagacha o'lchov yo'qolardi."""
+
+    def _frame_out(self, op, data):
+        self._send(data.encode() if isinstance(data, str) else data)
+
+    def read(self, n):
+        if self._nb and not self._pend and not self._readable():
+            return None
+        return self._rx(n)
 
 
 class WSMQTTClient(MQTTClient):
@@ -1216,34 +1234,17 @@ def maybe_return_to_primary(client):
     return mqtt_close(client)
 
 
-def publish_event(client, out):
-    """ON/OFF voqeasi. O'z brokerda QoS 1: broker PUBACK bilan tasdiqlamaguncha
-    publish xato beradi va voqea navbatda qoladi (keyin qayta yuboriladi).
-    2026-10-31 zavod3 ning ON voqeasi QoS 0 bilan yarim uzilgan ulanishga
-    ketib yo'qolgan edi. Takroriy voqeani server o'tkazib yuboradi.
-    HiveMQ (oddiy umqtt TLS soketi) da QoS 0 qoladi: u yerda setblocking(True)
-    vaqt chegarasini bekor qiladi va PUBACK kutish abadiy qotib qolishi mumkin;
-    WSStream esa o'qishni TLS soketining o'z vaqt chegarasi bilan qiladi."""
-    if isinstance(client, WSMQTTClient):
-        client.publish(MQTT_EVENTS_TOPIC, out, qos=1)
-    else:
-        client.publish(MQTT_EVENTS_TOPIC, out)
+def _idf():
+    """IDF heap: (jami bo'sh, eng katta bo'sh blok). TLS handshake shu yerdan oladi."""
+    try:
+        h = esp32.idf_heap_info(esp32.HEAP_DATA)
+        return sum(x[1] for x in h), max(x[2] for x in h)
+    except Exception:
+        return -1, -1
 
 
 def _dg():
-    try:
-        h = esp32.idf_heap_info(esp32.HEAP_DATA)
-        return "idf {}/{} py bo'sh {}".format(sum(x[1] for x in h), max(x[2] for x in h), gc.mem_free())
-    except Exception as e:
-        return str(e)
-
-
-def _idf_big():
-    """IDF heap'dagi eng katta bo'sh blok: TLS handshake shu yerdan oladi."""
-    try:
-        return max(h[2] for h in esp32.idf_heap_info(esp32.HEAP_DATA))
-    except Exception:
-        return -1
+    return "idf {} py bo'sh {}".format(_idf(), gc.mem_free())
 
 
 TLS_REBOOTS_FILE = "tls_reboots.txt"
@@ -1261,7 +1262,7 @@ def low_mem_reboot(e):
     t = str(e)
     if "xotira kam" not in t and "ALLOC" not in t:
         return
-    n = int(_read_float(TLS_REBOOTS_FILE, 0))
+    n = _read_int(TLS_REBOOTS_FILE)
     tez = n < 5
     if tez or uptime_s() >= LOWMEM_REBOOT_AFTER_S:
         print("[MQTT] TLS uchun xotira yo'q - qayta yuklanmoqda")
@@ -1289,8 +1290,8 @@ def _mqtt_connect_to(host, port):
         pass
     # ~33 KB kerak. Kam bo'lsa handshake xato beradi yoki ABADIY qotadi (WDT) -
     # urinmaymiz: o'lchash davom etadi, oflayn chegarada o'zi qayta yuklanadi.
-    if 0 <= _idf_big() < TLS_MIN_BLOCK:
-        raise OSError("TLS uchun xotira kam: {}".format(_idf_big()))
+    if 0 <= _idf()[1] < TLS_MIN_BLOCK:
+        raise OSError("TLS uchun xotira kam: {}".format(_idf()[1]))
     if host == OWN_BROKER:
         client = WSMQTTClient(
             client_id=MQTT_CLIENT_ID,
@@ -1319,6 +1320,9 @@ def _mqtt_connect_to(host, port):
         client.connect(timeout=SOCKET_TIMEOUT_S)
     except TypeError:
         client.connect()
+    if host != OWN_BROKER:
+        client.sock.setblocking(False)
+        client.sock = TLSStream(client.sock)
     restore_socket_timeout(client)      # o'rnatilgan ulanishga chegara qo'yiladi
     client.subscribe(MQTT_COMMAND_TOPIC)
     restore_socket_timeout(client)
@@ -1344,16 +1348,16 @@ def mqtt_ping(client):
 
 
 def mqtt_close(client):
-    if client is None:
-        return None
-    try:
-        client.disconnect()
-    except Exception:
-        pass
-    try:
-        client.sock.close()
-    except Exception:
-        pass
+    """Ulanishni DARHOL yopadi, hech narsa yozmaydi. Ilgari avval DISCONNECT
+    va yopilish ramkasi yuborilardi: o'lik ulanishda ularning har biri 15 s
+    kutib, o'lchashni to'xtatardi, zaxira brokerda (bloklanadigan TLS) esa
+    WDT gacha qotardi (24.12 simulyatsiyada isbotlangan). Broker uzilishni
+    soket yopilishidan o'zi biladi."""
+    if client is not None:
+        try:
+            client.sock.close()
+        except Exception:
+            pass
     return None
 
 
@@ -1378,20 +1382,44 @@ def mqtt_publish(client, topic, payload):
 # VOQEALAR NAVBATI (internet yo'q paytda ham saqlanadi)
 # ---------------------------------------------------------------------------
 
+def _navbat_tuzat():
+    """Navbat faylida matn bo'lmagan bayt bor (flesh buzilgan). Ilgari shundan
+    keyin birorta yangi o'lchov yozilmasdi, 3.9 ning birinchi nusxasida esa
+    plata har daqiqada qayta yonardi (24.12 simulyatsiyada topilgan). Butun
+    qatorlar saqlanadi, buzilganlari tashlanadi. Qatorlar sonini qaytaradi."""
+    tmp = EVENTS_QUEUE_FILE + ".tmp"
+    n = 0
+    with open(EVENTS_QUEUE_FILE, "rb") as src, open(tmp, "wb") as dst:
+        try:
+            while True:
+                feed_wdt()
+                line = src.readline(99)      # qator oxiri yo'qolgan bo'lsa ham RAM to'lmaydi
+                if not line:
+                    break
+                if line[:6] == b"LEVEL|" and line[-1] == 10 and min(line[:-1]) > 31 and max(line) < 127:
+                    dst.write(line)
+                    n += 1
+        except OSError:
+            pass                             # o'qilmaydigan blok: undan oldingisi saqlanadi
+    _replace(tmp, EVENTS_QUEUE_FILE)
+    return n
+
+
 def _queue_line_count():
     n = 0
     try:
         with open(EVENTS_QUEUE_FILE) as f:
             for _ in f:
                 n += 1
-    except OSError:
-        pass
+    except Exception as e:
+        if _exists(EVENTS_QUEUE_FILE):
+            print("[NAVBAT] fayl buzilgan, tuzatilmoqda:", e)
+            n = _navbat_tuzat()
     return n
 
 
-_boot_ticks = time.ticks_ms()
 _up_s = 0                    # yoqilgandan beri o'tgan soniya (jamlanadi)
-_up_last = _boot_ticks
+_up_last = time.ticks_ms()
 
 
 def uptime_s():
@@ -1412,12 +1440,7 @@ def _next_boot_id():
     """Har yoqilishda oshib boradigan raqam. Oflayn voqea QAYSI yoqilishda
     yozilganini bilish uchun kerak: qurilma qayta yuklangan bo'lsa, 'necha
     soniya oldin' hisobi ma'nosini yo'qotadi (uptime noldan boshlanadi)."""
-    try:
-        with open(BOOT_ID_FILE) as f:
-            n = int(f.read().strip())
-    except (OSError, ValueError):
-        n = 0
-    n = (n + 1) % 1000000
+    n = (_read_int(BOOT_ID_FILE) + 1) % 1000000
     try:
         _atomic_write(BOOT_ID_FILE, str(n))
     except Exception:
@@ -1486,31 +1509,28 @@ def _boot_anchors():
                         # Vaqti aniq qator: undan OLDINGI vaqtsiz qatorlar
                         # undan keyingi sanaga tushib qolmasligi kerak.
                         for b in order:
-                            if not sp[b][2]:
-                                sp[b][2] = -up
+                            if not sp[b][1]:
+                                sp[b][1] = -up
                     if up <= 0 or len(p) < 5 or int(p[4]) == BOOT_ID:
                         continue
                 except (ValueError, IndexError):
                     continue
                 s = sp.get(p[4])
                 if s is None:
-                    sp[p[4]] = [up, up, 0]
+                    sp[p[4]] = [up, 0]          # eng oxirgi o'lchov, yuqori chegara
                     order.append(p[4])
-                else:
-                    if up < s[0]:
-                        s[0] = up
-                    if up > s[1]:
-                        s[1] = up
+                elif up > s[0]:
+                    s[0] = up
     except OSError:
         return {}
     out = {}
     end = int(time.time() + UNIX_EPOCH_OFFSET) - uptime_s() - 1
     for b in reversed(order):
-        mn, mx, keyingi = sp[b]
+        mx, keyingi = sp[b]
         if keyingi and end >= keyingi:
             end = keyingi - 1
         out[b] = (end, mx)
-        end -= mx - mn + 1
+        end -= mx + 1            # bu yoqilish 0-soniyasidan ham oldin
     return out
 
 
@@ -1564,14 +1584,6 @@ def _resolve_event_time(line):
     # 5-maydon (yoqilish raqami) yuborilmaydi, undan keyingilari (extra) qoladi
     return "|".join(parts[:4] + parts[5:])
 
-def publish_reading(client, out):
-    """O'z brokerda QoS 1 - broker tasdiqlamasa qator navbatda qoladi.
-    Takroriy qatorni logger (qurilma, vaqt) bo'yicha o'tkazib yuboradi."""
-    if isinstance(client, WSMQTTClient):
-        client.publish(MQTT_TOPIC, out, qos=1)
-    else:
-        client.publish(MQTT_TOPIC, out)
-
 
 def _navbat_sanala():
     """Vaqtsiz qatorlarga sanani YUBORISHDAN OLDIN faylga yozib qo'yadi.
@@ -1599,13 +1611,18 @@ def flush_event_queue(client):
     bir xil: qatorma-qator, xato bo'lsa qolganlari saqlanadi)."""
     if not _exists(EVENTS_QUEUE_FILE) or client is None:
         return client
-    global _boot_anchor
+    global _boot_anchor, _soat_ok
     if not time_is_valid():
-        sync_time()
+        # Hech bir manba 10 daqiqada javob bermasa, qayta yonishdan qolgan soat
+        # ishlatiladi: aniqligi pastroq, lekin o'lchovlar sanasiz qolmaydi.
+        # main() manbani so'rashda davom etadi.
+        if not sync_time() and uptime_s() >= NTP_GIVEUP_S and _vaqt_mumkin(time.time()):
+            _soat_ok = 1
     valid = time_is_valid()
-    _boot_anchor = _boot_anchors() if valid else {}
+    _boot_anchor = {}
     if valid:
         try:
+            _boot_anchor = _boot_anchors()
             _navbat_sanala()
         except Exception as e:
             print("[NAVBAT] sanalashda xato:", e)
@@ -1639,7 +1656,9 @@ def flush_event_queue(client):
                 try:
                     if not net_write_ready(client):
                         raise OSError("soket yozishga tayyor emas")
-                    publish_reading(client, out)
+                    # QoS 1: broker tasdiqlamasa qator navbatda qoladi. Takroriy
+                    # qatorni logger (qurilma, vaqt) bo'yicha tashlab yuboradi.
+                    client.publish(MQTT_TOPIC, out, qos=1)
                     restore_socket_timeout(client)
                     sent += 1
                 except Exception as e:
@@ -1666,7 +1685,6 @@ def flush_event_queue(client):
 # qurilmadagi faylda (GitHub'ga ketmaydi). PIN yo'q bo'lsa o'zgartirib bo'lmaydi.
 
 SOZLAMA_FILE = "sozlama.json"
-SOZLAMA_DEFAULT = {"sensor_sm": 200.0, "litr_sm": 28.65, "sigim": 5730.0}
 CFG_RESEND_S = 600              # logger qayta ishga tushsa ham o'lcham tez yetib borsin
 LITR_QADAM = 10                 # sayt bilan bir xil yaxlitlash
 LIVE_SAMPLES = 30               # telefon: oxirgi ~1 daqiqa namunalari medianasi
@@ -1675,13 +1693,15 @@ PIN_QULF_S = 300
 
 
 def load_sozlama():
-    s = dict(SOZLAMA_DEFAULT)
-    s["pin"] = ""
+    s = {"sensor_sm": 200.0, "litr_sm": 28.65, "sigim": 5730.0, "pin": ""}
     try:
         with open(SOZLAMA_FILE) as f:
             s.update(ujson.load(f))
     except Exception:
         pass
+    if s.get("shakl") == "yotiq" and not (s.get("diametr_sm") and s.get("uzunlik_sm")):
+        print("[SOZLAMA] yotiq bochkaga diametr_sm va uzunlik_sm kerak")
+        s["shakl"] = ""         # aks holda cfg_line() har daqiqada platani qayta yondirardi
     return s
 
 
@@ -1861,8 +1881,9 @@ def web_poll():
         return
     try:
         cl.settimeout(3)
-        req = cl.recv(512)
-        line = req.split(b"\r\n", 1)[0].decode()
+        # So'rov BUTUN o'qiladi: o'qilmagan bayt qolsa close() javob o'rniga RST
+        # yuboradi. 512 da uzun so'rovli brauzerda sahifa ochilmasdi (24.12 test).
+        line = cl.recv(1024).split(b"\r\n", 1)[0].decode()
         path = line.split(" ")[1] if line.count(" ") >= 2 else "/"
         if path.startswith("/data"):
             body, ctype = _data_json(), "application/json"
@@ -1979,7 +2000,7 @@ def _wifi_info():
     return ssid, rssi, ip
 
 
-def _reply_status():
+def _cmd_status(rest):
     ssid, rssi, ip = _wifi_info()
     _reply("STATUS|{}|fw={}|up={}|mem={}|ssid={}|rssi={}|ip={}|masofa={}|navbat={}|upd={}|cfg={}/{}/{}|broker={}|ldr={}".format(
         DEVICE, FW_VERSION, uptime_s(), gc.mem_free(), ssid, rssi, ip, _last_dist,
@@ -2327,19 +2348,9 @@ def _cmd_rollback(rest):
     _later_reboot()
 
 
-_CMDS = {
-    "STATUS": lambda rest: _reply_status(),
-    "SET_CFG": _cmd_set_cfg, "SET_PIN": _cmd_set_pin,
-    "WIFI_SET": _cmd_wifi_set, "WIFI_ADD": _cmd_wifi_add, "WIFI_DEL": _cmd_wifi_del,
-    "WIFI_LIST": _cmd_wifi_list, "SCAN": _cmd_scan,
-    "NAME": _cmd_name, "REBOOT": _cmd_reboot, "LS": _cmd_ls, "CRC": _cmd_crc,
-    "PUT": _cmd_put, "COMMIT": _cmd_commit, "ABORT": _cmd_abort, "ROLLBACK": _cmd_rollback,
-}
-
-
 def remote_command(line):
     if line == "STATUS":
-        _reply_status()
+        _cmd_status("")
         return
     p = line.split("|", 3)
     if len(p) < 3 or p[0] != "K":
@@ -2349,7 +2360,7 @@ def remote_command(line):
         _reply("ERR|" + err)
         return
     name = p[2]
-    fn = _CMDS.get(name)
+    fn = globals().get("_cmd_" + name.lower())     # SET_CFG -> _cmd_set_cfg: jadval ~400 bayt RAM olardi
     if fn is None:
         _reply("ERR|noma'lum buyruq: " + name)
         return
@@ -2369,14 +2380,38 @@ _poller.register(sys.stdin, select.POLLIN)
 _last_dist = None
 
 
+_ser = b""
+
+
+def _serial_qator():
+    """USB portdan kelgan to'liq qator, bo'lmasa None. HECH QACHON kutmaydi.
+    readline() qator oxirini abadiy kutadi: portdagi bitta begona bayt (kabel
+    ulanganda, elektr shovqinida) yonish oynasida platani butunlay qotirardi
+    (WDT hali yoqilmagan), keyinroq esa WDT qayta yondirguncha 2 daqiqa.
+    Eng uzun qator - USB yangilashdagi 150 baytli bo'lak, ~220 belgi (port
+    buferi 260 bayt)."""
+    global _ser
+    for _ in range(300):
+        if not _poller.poll(0):
+            return None
+        c = sys.stdin.buffer.read(1)
+        if c != b"\r" and c != b"\n":        # ba'zi terminalda Enter = faqat \r
+            if len(_ser) < 600:
+                _ser += c
+            continue
+        q, _ser = _ser, b""
+        try:
+            q = q.decode().strip()
+        except UnicodeError:
+            continue                         # buzuq bayt: qator tashlanadi
+        if q:
+            return q
+    return None
+
+
 def check_serial_commands():
-    if not _poller.poll(0):
-        return
-    line = sys.stdin.readline()
-    if not line:
-        return
-    line = line.strip()
-    if not line:
+    line = _serial_qator()
+    if line is None:
         return
     if line == "SCAN_WIFI":
         try:
@@ -2425,11 +2460,9 @@ def boot_safe_window():
     led_set(True)          # yonish paytida chiroq uzluksiz yonadi
     t0 = time.time()
     while time.time() - t0 < BOOT_SAFE_WINDOW_S:
-        if _poller.poll(0):
-            line = sys.stdin.readline()
-            if line and line.strip().upper() == "SAFE":
-                print("[BOOT] XAVFSIZ REJIM - dastur to'xtatildi, REPL ochiq")
-                return False        # chiroq yonib qoladi = xavfsiz rejim belgisi
+        if (_serial_qator() or "").upper() == "SAFE":
+            print("[BOOT] XAVFSIZ REJIM - dastur to'xtatildi, REPL ochiq")
+            return False            # chiroq yonib qoladi = xavfsiz rejim belgisi
         time.sleep(0.1)
     led_set(False)
     return True
@@ -2458,15 +2491,29 @@ def pin_heap_area():
     # Qo'shimcha bo'lak hajmi = eng katta bo'sh IDF blok (yoki heap hajmi).
     # Uni cheklash uchun WiFi+TLS ga kerakli IDF vaqtincha sensor UART'ining
     # qabul buferi sifatida band qilinadi, bo'lak olingach bo'shatiladi.
-    bal = False
-    if _idf_big() > HEAP_IDF_KEEP + 20000:
+    bal = _idf()[1] > HEAP_IDF_KEEP + 20000
+    if bal:
         try:
             _uart.init(baudrate=SENSOR_BAUD, bits=8, parity=None, stop=1,
                        rx=SENSOR_RX_PIN, tx=SENSOR_UART_TX_PIN, rxbuf=HEAP_IDF_KEEP)
-            bal = True
         except Exception as e:
+            # UART drayveri o'chiq qoladi - pastda baribir 256 bayt bilan qayta
+            # ochiladi (aks holda datchik keyingi yoqilishgacha javob bermasdi)
             print("[BOOT] ballast xato:", e)
-    _HEAP_PIN = bytearray(4096)     # 56 KB bo'lakda 4 KB uzluksiz joy yo'q
+    # 56 KB bo'lakdagi bo'sh joy vaqtincha to'ldiriladi, shunda navbatdagi 1 KB
+    # faqat yangi bo'lakka sig'adi: oxirgisi qoziq bo'lib qoladi, qolgani
+    # bo'shatiladi. Ilgari "4 KB birinchi bo'lakka sig'maydi" deb faraz qilingan
+    # edi - kod kichraysa sig'adi va qo'shimcha bo'lak yo'qoladi (24.12). Bo'lak
+    # kod yuklanayotganda olingan bo'lsa IDF kamaymaydi, 24 KB chegara yetadi.
+    bosh = _idf()[0]
+    t = []
+    try:
+        while len(t) < 24 and _idf()[0] > bosh - 20000:
+            t.append(bytearray(1024))
+    except MemoryError as e:
+        print("[BOOT] qoziq xato:", e)
+    _HEAP_PIN = t.pop() if t else None
+    t = None
     if bal:
         _uart.init(baudrate=SENSOR_BAUD, bits=8, parity=None, stop=1,
                    rx=SENSOR_RX_PIN, tx=SENSOR_UART_TX_PIN, rxbuf=256)
@@ -2475,7 +2522,7 @@ def pin_heap_area():
 
 
 def main():
-    global wdt, _last_dist, _cfg_dirty, _wifi_reapply, _put_name, _wifi_fails
+    global wdt, _last_dist, _cfg_dirty, _wifi_reapply, _put_name, _wifi_fails, _vaqt_yangi
 
     if not boot_safe_window():
         return
@@ -2496,8 +2543,6 @@ def main():
         wifi_begin()
     except Exception as e:
         print("[WIFI] ulanishni boshlab bo'lmadi:", e, "- OFLAYN davom etadi")
-    if wifi_is_up():
-        sync_time()
 
     try:
         print("[BOOT] reset_cause =", machine.reset_cause())
@@ -2511,8 +2556,7 @@ def main():
     last_ping = uptime_s()
     last_ota_check = now
     last_wifi_check = now
-    last_ntp_retry = now
-    last_ntp_resync = now
+    last_ntp = now - NTP_RETRY_INTERVAL_S   # WiFi allaqachon ulangan bo'lsa ham darhol so'ralsin
     boot_mono = uptime_s()
     window = []          # shu daqiqadagi namunalar (sm)
     tries = 0            # shu daqiqadagi urinishlar
@@ -2521,23 +2565,23 @@ def main():
 
     client = None
     mqtt_first = False       # WiFi ulangach birinchi MQTT urinishi qilindimi
-    wifi_up_at = 0
 
-    offline_reboots = int(_read_float(OFFLINE_REBOOTS_FILE, 0))
+    offline_reboots = _read_int(OFFLINE_REBOOTS_FILE)
     offline_limit = min(OFFLINE_REBOOT_S * (2 ** min(offline_reboots, 8)), OFFLINE_REBOOT_MAX_S)
     last_online = uptime_s()
 
     while True:
         feed_wdt()
         check_serial_commands()
-        _oldingi = now
         now = time.time()
-        if abs(now - _oldingi) > 3600:
-            # Soat sakradi (2000 -> 2026: NTP/HTTP vaqti navbat yuborishda ham
-            # o'rnatilishi mumkin). Taymerlar tiklanmasa, hisobot 1 ta namuna
-            # bilan darhol ketib, datchik xatosi (-1) deb yozilishi mumkin.
+        if _vaqt_yangi:
+            # Soat sakradi (NTP/HTTP vaqti navbat yuborishda ham o'rnatilishi
+            # mumkin). Taymerlar tiklanmasa, hisobot 1 ta namuna bilan darhol
+            # ketib, datchik xatosi (-1) deb yozilishi yoki o'lchash soat
+            # yetib kelguncha to'xtab qolishi mumkin.
+            _vaqt_yangi = False
             last_sample = last_report = last_check_msg = last_cfg = now
-            last_wifi_check = last_ntp_retry = last_ota_check = last_ntp_resync = now
+            last_wifi_check = last_ota_check = last_ntp = now
 
         # --- Broker bilan aloqa uzoq yo'q -> o'zini qayta yuklash ---
         if client is not None:
@@ -2554,17 +2598,13 @@ def main():
             time.sleep(1)
             machine.reset()
 
-        if wifi_poll():
-            last_ntp_retry = 0
+        if wifi_poll() and not time_is_valid():
+            last_ntp = now - NTP_GIVEUP_S     # shu aylanishdayoq so'raladi
         # TLS xotirani eng ko'p shu paytda topadi: veb-server va boshqa
         # ishlar heap'ni bo'lib tashlamasidan OLDIN birinchi ulanish qilinadi.
         # WiFi ulangan ZAHOTI (NTP, veb-server heap'ni bo'lishidan oldin) -
-        # 3-5 s kutish sinovda natijani yomonlashtirdi (17.12). 0 = WiFi yo'q.
-        if not wifi_is_up():
-            wifi_up_at = 0
-        elif not wifi_up_at:
-            wifi_up_at = uptime_s()
-        if wifi_up_at and not mqtt_first and uptime_s() - wifi_up_at >= 0:
+        # 3-5 s kutish sinovda natijani yomonlashtirdi (17.12).
+        if wifi_is_up() and not mqtt_first:
             mqtt_first = True
             if client is None:
                 try:
@@ -2592,18 +2632,25 @@ def main():
         # tuzalardi. Aloqa bo'lmasa jurnal turadi - o'lchash davom etadi.
         if (boot_mono is not None and uptime_s() - boot_mono >= OTA_STABLE_AFTER_S
                 and (_mqtt_ok_once or not _exists(UPD_PENDING_FILE))):
-            boot_mono = None
             confirm_ota_stable()
             confirm_update_stable()
+            # Jurnal o'chmay qolsa (flesh xatosi) bir daqiqadan keyin yana
+            # uriniladi: u qolib ketsa keyingi yoqilishlar "sinov" deb sanalib,
+            # yaxshi kod orqaga qaytarilardi.
+            boot_mono = None
+            if _exists(UPD_PENDING_FILE):
+                boot_mono = uptime_s() - OTA_STABLE_AFTER_S + 60
 
-        # Vaqt sakrasa (NTP) taymerlar tiklanadi - aks holda daqiqalik
-        # hisobot yoki namuna "o'tkazib yuborilgan" deb hisoblanardi.
-        if wifi_is_up() and time_is_valid() and now - last_ntp_resync >= NTP_RESYNC_INTERVAL_S:
-            last_ntp_resync = now
-            if sync_time():
-                now = time.time()
-                last_sample = last_report = last_check_msg = last_cfg = now
-                last_wifi_check = last_ntp_retry = last_ota_check = now
+        # Soat tasdiqlangan bo'lsa sutkada bir marta so'raladi, bo'lmasa har daqiqada,
+        # 10 daqiqadan keyin esa har 10 daqiqada: internet yo'q paytda har so'rov
+        # ~15 s kutadi va namunalarning yarmi olinmay qolardi. Sozlangach
+        # taymerlarni keyingi aylanish boshi tiklaydi - aks holda daqiqalik
+        # hisobot "o'tkazib yuborilgan" deb hisoblanardi.
+        if wifi_is_up() and now - last_ntp >= (
+                NTP_RESYNC_INTERVAL_S if _soat_ok == 2 else
+                NTP_RETRY_INTERVAL_S if uptime_s() < NTP_GIVEUP_S else NTP_GIVEUP_S):
+            last_ntp = now
+            sync_time()
 
         if (not _wifi_pending) and now - last_wifi_check >= wifi_retry_interval():
             last_wifi_check = now
@@ -2614,13 +2661,6 @@ def main():
                     wifi_begin()
                 except Exception as e:
                     print("[WIFI] ulanishni boshlab bo'lmadi:", e)
-
-        if (not time_is_valid()) and wifi_is_up() and now - last_ntp_retry >= NTP_RETRY_INTERVAL_S:
-            last_ntp_retry = now
-            if sync_time():
-                now = time.time()
-                last_sample = last_report = last_check_msg = last_cfg = now
-                last_wifi_check = last_ntp_retry = last_ota_check = now
 
         # Fayl qabul qilinayotganda ping yuborilmaydi: ma'lumot baribir oqib
         # turibdi, kelayotgan katta xabar bilan bir paytda TLS write esa qotib
@@ -2645,11 +2685,12 @@ def main():
         while _replies and client is not None:
             _rt = _replies.pop(0)
             print("[REPLY] yuborilmoqda:", len(_rt), "bayt")
-            client = mqtt_publish(client, MQTT_REPLY_TOPIC, _rt)
+            client = mqtt_publish(client, DEVICE + "/reply", _rt)
             print("[REPLY] yuborildi" if client is not None else "[REPLY] yuborilmadi")
         if _wifi_reapply:
             _wifi_reapply = False
             _wifi_fails = 0
+            time.sleep(1)               # "OK|WIFI_SET" javobi efirga chiqib ulgursin
             client = mqtt_close(client)
             try:
                 network.WLAN(network.STA_IF).disconnect()

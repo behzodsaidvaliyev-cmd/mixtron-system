@@ -400,7 +400,7 @@ def main():
     ap.add_argument("-q", "--qurilma", default="solyarka3")
     ap.add_argument("--papka", help="mqtt_config.json va sozlama.json joylashgan papka")
     ap.add_argument("--serial", metavar="COM", help="MQTT o'rniga USB (masalan COM3)")
-    ap.add_argument("--bolak", type=int, help="fayl bo'lagi hajmi (bayt, standart: MQTT 600, serial 150)")
+    ap.add_argument("--bolak", type=int, help="fayl bo'lagi hajmi (bayt, standart: MQTT 1500, serial 150)")
     ap.add_argument("-v", "--batafsil", action="store_true", help="serial: qurilma chiqishini ham ko'rsat")
     ap.add_argument("--build-yoq", action="store_true", help="yangila: qismlarni qayta yig'masdan mavjudini yuborish")
     ap.add_argument("buyruq")
