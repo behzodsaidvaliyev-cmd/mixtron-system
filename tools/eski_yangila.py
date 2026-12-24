@@ -71,11 +71,25 @@ def log(*a):
 
 
 def onlayn_kut(beri, sekund=1500):
-    t_end = time.time() + sekund
+    # ONLINE xabari (QoS0, saqlanmaydi) o'tkazib yuborilishi mumkin: kompyuter
+    # MQTT ulanishi o'sha payt uzilgan bo'lsa yoki plata xato aniqlanishidan
+    # oldin qayta yongan bo'lsa. Shuning uchun 5 daqiqa jimlikdan keyin har
+    # 2 daqiqada bitta STATUS so'rovi yuboriladi (3.0 da yakka STATUS xavfsiz).
+    t0 = time.time()
+    t_end = t0 + sekund
+    keyingi = t0 + 300
     while time.time() < t_end:
         if tr.online_ts >= beri:
             time.sleep(3)
             return True
+        if time.time() >= keyingi:
+            keyingi = time.time() + 120
+            try:
+                b.buyruq("STATUS", ok="STATUS|", timeout=20, urinish=1)
+                log("plata STATUS ga javob berdi (ONLINE xabari o'tkazib yuborilgan)")
+                return True
+            except uzoq.Xato:
+                pass
         time.sleep(1)
     return False
 
@@ -186,7 +200,7 @@ def main():
             qayta_yonish += 1
             log("XATO:", e, "- plata qayta ulanishini kutyapman")
             if not onlayn_kut(time.time() - 1):
-                sys.exit("plata 10 daqiqada qaytmadi")
+                sys.exit("plata 25 daqiqada qaytmadi")
             log("plata qaytdi")
     log("hammasi yuborildi ({:.0f} s, {} marta uzildi). COMMIT...".format(time.time() - t0, qayta_yonish))
     b.buyruq("COMMIT", ",".join(fayllar), ok="OK|COMMIT", urinish=1, timeout=25)
