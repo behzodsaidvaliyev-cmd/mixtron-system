@@ -556,26 +556,47 @@ def time_is_valid():
 _OYLAR = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 
-def time_from_http(resp):
-    """Broker WebSocket javobidagi "Date:" sarlavhasidan soatni o'rnatadi.
-    Zavod tarmog'i NTP'ni (UDP 123) to'sib qo'ysa ham TLS 443 ochiq - shunda
-    vaqt MQTT ulanishi bilan birga keladi (Codex #03). Aniqlik ~1 s."""
+def time_from_http():
+    """NTP (UDP 123) to'silgan bo'lsa soatni o'z brokerimiz serverining oddiy
+    HTTP (80-port, TLS'siz) javobidagi "Date:" sarlavhasidan oladi.
+    WebSocket (101) javobida "Date" YO'Q - 24.12 da jonli tekshirilgan, shuning
+    uchun alohida so'rov yuboriladi. Aniqlik ~1 s."""
+    global time_synced
+    s = None
     try:
+        s = socket.socket()
+        s.settimeout(5)
+        s.connect(socket.getaddrinfo(OWN_BROKER, 80)[0][-1])
+        s.send(b"HEAD / HTTP/1.0\r\nHost: " + OWN_BROKER.encode() + b"\r\n\r\n")
+        resp = b""
+        while b"\r\n\r\n" not in resp and len(resp) < 1024:
+            d = s.recv(256)
+            if not d:
+                break
+            resp += d
         for ln in resp.decode().split("\r\n"):
             if ln[:5].lower() != "date:":
                 continue
-            p = ln[5:].split()                  # Wed, 24 Dec 2026 10:00:00 GMT
+            p = ln[5:].split()                  # Thu, 24 Dec 2026 10:00:00 GMT
             y, mon, d = int(p[3]), _OYLAR.index(p[2][:3].lower()) + 1, int(p[1])
-            hh, mm, ss = (int(x) for x in p[4].split(":"))
+            hh, mm, ss = [int(x) for x in p[4].split(":")]
             mp = time.mktime((y, mon, d, hh, mm, ss, 0, 0))
             if not (MIN_VALID_TIME_S <= mp + UNIX_EPOCH_OFFSET <= MAX_VALID_TIME_S):
                 print("[TIME] HTTP vaqti ishonchsiz - rad etildi:", ln)
                 return False
             machine.RTC().datetime((y, mon, d, time.localtime(mp)[6], hh, mm, ss, 0))
-            print("[TIME] vaqt broker javobidan olindi (UTC):", time.localtime())
+            time_synced = True
+            print("[TIME] vaqt HTTP orqali olindi (UTC):", time.localtime())
             return True
+        print("[TIME] HTTP javobida Date yo'q")
     except Exception as e:
-        print("[TIME] HTTP vaqti o'qilmadi:", e)
+        print("[TIME] HTTP vaqti olinmadi:", e)
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
     return False
 
 
@@ -600,13 +621,13 @@ def sync_time():
             except Exception:
                 pass
             print("[TIME] NTP ishonchsiz vaqt qaytardi - rad etildi:", time.localtime())
-            return False
+            return time_from_http()
         time_synced = True
         print("[TIME] NTP sozlandi (UTC):", time.localtime())
         return True
     except Exception as e:
         print("[TIME] NTP xato:", e)
-        return False
+        return time_from_http()
 
 
 def _decode_ssid(raw):
@@ -1119,8 +1140,6 @@ class WSMQTTClient(MQTTClient):
             raise OSError("ws: upgrade rad etildi: " + resp.split(b"\r\n", 1)[0].decode())
         self.sock = ws
         print("[WS] upgrade qabul qilindi")
-        if not time_is_valid():
-            time_from_http(resp)
         # Quyidagi - umqtt.simple connect() dagi CONNECT paketi (o'zgarishsiz).
         premsg = bytearray(b"\x10\0\0\0\0\0")
         msg = bytearray(b"\x04MQTT\x04\x02\0\0")
@@ -1156,7 +1175,7 @@ _broker_fails = 0
 _fallback_since = 0     # zaxira brokerga qachon o'tilgan (uptime_s)
 
 
-_mqtt_ok_once = False      # shu yoqilishda MQTT kamida bir marta ulandimi
+_mqtt_ok_once = False      # shu yoqilishda O'Z brokerimizga kamida bir marta ulandimi
 
 
 def mqtt_connect():
@@ -1176,7 +1195,8 @@ def mqtt_connect():
             print("[MQTT] boshqa brokerga o'tiladi:", brokers[_broker_idx][0])
         raise
     _broker_fails = 0
-    _mqtt_ok_once = True
+    if _broker_idx == 0:        # masofaviy boshqaruv faqat O'Z brokerimiz orqali
+        _mqtt_ok_once = True
     return client
 
 
@@ -1233,20 +1253,28 @@ def low_mem_reboot(e):
     """TLS handshake xotira topolmadi (ALLOC_FAILED, taxminan har 3-urinishda,
     xotira bir xil bo'lsa ham) yoki heap allaqachon bo'lingan. Muvaffaqiyatsiz
     handshake heap'ni ~23 KB ga tushiradi va bu o'zidan o'tmaydi - faqat
-    qayta yuklash tiklaydi (~20 s). Ketma-ket ko'pi 5 marta darhol; keyin va
-    yangi kod sinovda bo'lsa (u 180 s da tasdiqlanadi, oldingi qayta yuklashlar
-    uni orqaga qaytarardi) - LOWMEM_REBOOT_AFTER_S dan keyin."""
+    qayta yuklash tiklaydi (~20 s). Ketma-ket ko'pi 5 marta darhol, keyin
+    LOWMEM_REBOOT_AFTER_S dan keyin. Yangi kod sinovda bo'lsa, shu 5 tasi
+    sinov urinishi deb SANALMAYDI (hisob qaytariladi): tasodifiy xotira xatosi
+    yaxshi kodni orqaga qaytarmasin. 5 tadan keyingilari sanaladi - xotirasi
+    umuman yetmaydigan kod baribir eskisiga qaytadi."""
     t = str(e)
     if "xotira kam" not in t and "ALLOC" not in t:
         return
     n = int(_read_float(TLS_REBOOTS_FILE, 0))
-    tez = n < 5 and not _exists(UPD_PENDING_FILE)
+    tez = n < 5
     if tez or uptime_s() >= LOWMEM_REBOOT_AFTER_S:
         print("[MQTT] TLS uchun xotira yo'q - qayta yuklanmoqda")
         try:
             _atomic_write(TLS_REBOOTS_FILE, str(n + 1))
-        except Exception:
-            pass
+            if tez and _exists(UPD_PENDING_FILE):
+                with open(UPD_PENDING_FILE) as f:
+                    lines = f.read().split("\n")
+                if lines[0].strip() in ("1", "2", "3"):
+                    lines[0] = str(int(lines[0]) - 1)
+                    _atomic_write(UPD_PENDING_FILE, "\n".join(lines))
+        except Exception as e2:
+            print("[MQTT] hisob yozilmadi:", e2)
         time.sleep(1)
         machine.reset()
 
@@ -1452,18 +1480,21 @@ def _boot_anchors():
         with open(EVENTS_QUEUE_FILE) as f:
             for line in f:
                 p = line.strip().split("|")
-                if len(p) < 5:
-                    continue
                 try:
                     up = -int(p[1])
-                    same = int(p[4]) == BOOT_ID
-                except ValueError:
-                    continue
-                if up <= 0 or same:
+                    if up < 0:
+                        # Vaqti aniq qator: undan OLDINGI vaqtsiz qatorlar
+                        # undan keyingi sanaga tushib qolmasligi kerak.
+                        for b in order:
+                            if not sp[b][2]:
+                                sp[b][2] = -up
+                    if up <= 0 or len(p) < 5 or int(p[4]) == BOOT_ID:
+                        continue
+                except (ValueError, IndexError):
                     continue
                 s = sp.get(p[4])
                 if s is None:
-                    sp[p[4]] = [up, up]
+                    sp[p[4]] = [up, up, 0]
                     order.append(p[4])
                 else:
                     if up < s[0]:
@@ -1475,7 +1506,9 @@ def _boot_anchors():
     out = {}
     end = int(time.time() + UNIX_EPOCH_OFFSET) - uptime_s() - 1
     for b in reversed(order):
-        mn, mx = sp[b]
+        mn, mx, keyingi = sp[b]
+        if keyingi and end >= keyingi:
+            end = keyingi - 1
         out[b] = (end, mx)
         end -= mx - mn + 1
     return out
@@ -1540,6 +1573,27 @@ def publish_reading(client, out):
         client.publish(MQTT_TOPIC, out)
 
 
+def _navbat_sanala():
+    """Vaqtsiz qatorlarga sanani YUBORISHDAN OLDIN faylga yozib qo'yadi.
+    Yuborish o'rtasida plata o'chsa, yuborilgan qatorlar qayta yuboriladi:
+    sana har safar yangidan hisoblansa, bitta o'lchov ikki xil vaqt bilan
+    ikki marta yozilardi. Fayldagi sana o'zgarmas - logger takrorni tashlaydi."""
+    with open(EVENTS_QUEUE_FILE) as f:
+        for line in f:
+            if "|-" in line[:8]:
+                break
+        else:
+            return
+    tmp = EVENTS_QUEUE_FILE + ".tmp"
+    with open(EVENTS_QUEUE_FILE) as src, open(tmp, "w") as dst:
+        for line in src:
+            feed_wdt()
+            line = line.strip()
+            if line:
+                dst.write((_resolve_event_time(line) or line) + "\n")
+    _replace(tmp, EVENTS_QUEUE_FILE)
+
+
 def flush_event_queue(client):
     """Navbatdagi o'lchovlarni yuboradi (zavod kodidagi voqealar navbati bilan
     bir xil: qatorma-qator, xato bo'lsa qolganlari saqlanadi)."""
@@ -1550,6 +1604,11 @@ def flush_event_queue(client):
         sync_time()
     valid = time_is_valid()
     _boot_anchor = _boot_anchors() if valid else {}
+    if valid:
+        try:
+            _navbat_sanala()
+        except Exception as e:
+            print("[NAVBAT] sanalashda xato:", e)
     sent = 0
     kept = 0
     failed = False
@@ -1566,6 +1625,7 @@ def flush_event_queue(client):
                 if failed or uptime_s() >= t_end:
                     # Vaqt aniq bo'lsa, qolgan qator haqiqiy sana bilan saqlanadi:
                     # keyingi urinishda tayanch nuqta o'zgarsa ham sanasi o'zgarmaydi.
+                    feed_wdt()
                     out = _resolve_event_time(line) if valid else None
                     dst.write((out or line) + "\n")
                     kept += 1
@@ -1936,6 +1996,11 @@ def fallback_loader_check():
         print("[UPD] app.py ishlamadi (zaxira yuklovchi) - ESKI VERSIYA qaytarilmoqda")
         with open(UPD_PENDING_FILE) as f:
             lines = f.read().split("\n")
+        if lines[0].strip() not in ("0", "1", "2", "3"):
+            # 98 = tiklash allaqachon urinilgan, lekin fayl xatosi bilan
+            # tugagan. Yana qayta yuklansa cheksiz aylanib, o'lchash to'xtardi.
+            print("[UPD] tiklash tugallanmagan - zaxira yuklovchida davom etiladi")
+            return
         lines[0] = "99"
         _atomic_write(UPD_PENDING_FILE, "\n".join(lines))
         time.sleep(1)
@@ -2124,6 +2189,7 @@ def _cmd_put(rest):
             _put_ok_write(ok)
         with open(tmp, "wb"):
             pass
+        _put_last = None
         _put_name = fn
         _put_next = 0
         _put_crc = 0
@@ -2464,7 +2530,14 @@ def main():
     while True:
         feed_wdt()
         check_serial_commands()
+        _oldingi = now
         now = time.time()
+        if abs(now - _oldingi) > 3600:
+            # Soat sakradi (2000 -> 2026: NTP/HTTP vaqti navbat yuborishda ham
+            # o'rnatilishi mumkin). Taymerlar tiklanmasa, hisobot 1 ta namuna
+            # bilan darhol ketib, datchik xatosi (-1) deb yozilishi mumkin.
+            last_sample = last_report = last_check_msg = last_cfg = now
+            last_wifi_check = last_ntp_retry = last_ota_check = last_ntp_resync = now
 
         # --- Broker bilan aloqa uzoq yo'q -> o'zini qayta yuklash ---
         if client is not None:

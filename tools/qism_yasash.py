@@ -66,7 +66,14 @@ def _ld_jurnal(lines):
     f = open("upd_pending.tmp", "w")
     f.write("\\n".join(lines))
     f.close()
-    os.rename("upd_pending.tmp", "upd_pending.txt")
+    try:
+        os.rename("upd_pending.tmp", "upd_pending.txt")
+    except OSError:
+        # FAT'da rename mavjud faylni bosib yozmaydi - joyida yoziladi
+        f = open("upd_pending.txt", "w")
+        f.write("\\n".join(lines))
+        f.close()
+        os.remove("upd_pending.tmp")
 
 
 def _upd_rollback():
@@ -89,9 +96,13 @@ def _upd_rollback():
         n = 99
     if 0 <= n < 3:
         lines[0] = str(n + 1)
-        _ld_jurnal(lines)
-        print("[YUKLOVCHI] yangi kod sinovda ({}/3)".format(n + 1))
-        return
+        try:
+            _ld_jurnal(lines)
+            print("[YUKLOVCHI] yangi kod sinovda ({}/3)".format(n + 1))
+            return
+        except OSError as e:
+            # Urinish sanalmasa buzuq kod cheksiz aylanardi - darhol tiklanadi
+            print("[YUKLOVCHI] jurnal yozilmadi:", e)
     print("[YUKLOVCHI] yangi kod barqaror emas - ESKI VERSIYA tiklanmoqda")
     xato = 0
     # Har qadam qayta bajarilsa ham bir xil natija beradi: tiklash yarmida tok

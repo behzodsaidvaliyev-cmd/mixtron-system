@@ -295,9 +295,20 @@ class Boshqaruv:
             print("  yuborildi:", f)
         print("Yuborish tugadi ({:.0f} s). Qo'llanmoqda...".format(time.time() - t0))
         beri = time.time() - 5
-        self.buyruq("COMMIT", ",".join(fayllar), ok="OK|COMMIT", urinish=1, timeout=25)
+        self.commit(fayllar)
         print("Qurilma qayta yuklanmoqda va yangi kodni sinaydi (180 s, MQTT ulanishi shart)...")
         self.tugashini_kut({f: "{:08x}".format(local[f]) for f in fayllar}, beri)
+
+    def commit(self, fayllar):
+        """COMMIT yuboradi. Javob yo'qolsa ham xato EMAS: plata uni bajargan
+        bo'lishi mumkin - natijani tugashini_kut (fw, upd, CRC) aniqlaydi.
+        Plata ERR qaytarsa, Xato chiqadi."""
+        try:
+            self.buyruq("COMMIT", ",".join(fayllar), ok="OK|COMMIT", urinish=1, timeout=25)
+        except Xato as e:
+            if "javob yo'q" not in str(e):
+                raise
+            print("COMMIT javobi kelmadi - natija holatdan aniqlanadi")
 
     def online_kut(self, sekund, beri=None):
         """Plata qayta ulanib ONLINE yuborishini kutadi (MQTT). beri - shu
@@ -347,7 +358,9 @@ class Boshqaruv:
                 kv = dict(x.partition("=")[::2] for x in r.split("|")[2:])
                 fw, upd = kv.get("fw", "?"), kv.get("upd", "?")
                 print("  holat: fw={} upd={} up={}".format(fw, upd, kv.get("up", "?")))
-                if fw != kutilgan:
+                # Yangilanish kutilayotganda eski fw - plata hali qayta yonmagan;
+                # faqat upd=yoq bilan eski fw haqiqiy muvaffaqiyatsizlik.
+                if fw != kutilgan and upd == "yoq":
                     raise Xato("plata fw={} da ishlayapti, kutilgan {} (eski versiyaga qaytgan)".format(fw, kutilgan))
                 if upd == "yoq":
                     break

@@ -204,6 +204,16 @@ def main():
                 tayyor[f] = lcrc[f]
                 json.dump(tayyor, open(holat_f, "w"))
                 log("  tayyor:", f, "({:.0f} s)".format(time.time() - t0))
+            # 3.0 COMMIT yo'q .new faylni JIM o'tkazib yuboradi - aralash kod
+            # qolardi. Shuning uchun holat fayliga ishonmay, platadan so'raymiz.
+            r = b.buyruq("LS", ok="LS|", timeout=20)
+            bor = dict(x.rpartition(":")[::2] for x in r.split("|", 1)[1].split(","))
+            yoq = [f for f in fayllar if f not in SKIP and bor.get(f + ".new") != str(len(local[f]))]
+            if yoq:
+                log("platada yo'q yoki chala, qayta yuboriladi:", ", ".join(yoq))
+                for f in yoq:
+                    tayyor.pop(f, None)
+                continue
             break
         except uzoq.Xato as e:
             qayta_yonish += 1
@@ -213,13 +223,17 @@ def main():
             log("plata qaytdi")
     log("hammasi yuborildi ({:.0f} s, {} marta uzildi). COMMIT...".format(time.time() - t0, qayta_yonish))
     beri = time.time() - 5
-    b.buyruq("COMMIT", ",".join(fayllar), ok="OK|COMMIT", urinish=1, timeout=25)
-    os.remove(holat_f)          # COMMIT qabul qilindi - keyingi ishga tushish toza boshlanadi
+    # COMMIT dan keyin .new lar qolmaydi: muvaffaqiyatsiz tugasa keyingi ishga
+    # tushishda fayllar qayta yuborilsin, faqat ko'prik holati saqlanadi.
+    json.dump({k: v for k, v in tayyor.items() if k[0] == "_"}, open(holat_f, "w"))
     try:
-        # 3.0 dan keyin yuklovchi hali eski: app.py ni keyin "uzoq yangila" almashtiradi
-        b.tugashini_kut(lcrc, beri)
+        b.commit(fayllar)
+        # 3.0 dan keyin yuklovchi hali eski: app.py ni keyin "uzoq yangila" almashtiradi.
+        # SKIP fayllar yuborilmagan - ularni ham "uzoq yangila" solishtiradi.
+        b.tugashini_kut({f: c for f, c in lcrc.items() if f not in SKIP}, beri)
     except uzoq.Xato as e:
         sys.exit("YAKUNIY TEKSHIRUV O'TMADI: {}".format(e))
+    os.remove(holat_f)
     log("jami {:.0f} s".format(time.time() - t0))
 
 main()
