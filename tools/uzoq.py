@@ -294,18 +294,32 @@ class Boshqaruv:
                     print("  qayta urinish:", f)
             print("  yuborildi:", f)
         print("Yuborish tugadi ({:.0f} s). Qo'llanmoqda...".format(time.time() - t0))
+        beri = time.time() - 5
         self.buyruq("COMMIT", ",".join(fayllar), ok="OK|COMMIT", urinish=1, timeout=25)
-        print("Qurilma qayta yuklanmoqda va yangi kodni sinaydi...")
-        self.tugashini_kut()
+        print("Qurilma qayta yuklanmoqda va yangi kodni sinaydi (180 s, MQTT ulanishi shart)...")
+        self.tugashini_kut({f: "{:08x}".format(local[f]) for f in fayllar}, beri)
 
     def online_kut(self, sekund, beri=None):
         """Plata qayta ulanib ONLINE yuborishini kutadi (MQTT). beri - shu
-        paytdan keyin kelgan ONLINE ham hisoblanadi (navbatdan o'chgan bo'lsa ham)."""
-        t_end = time.time() + sekund
+        paytdan keyin kelgan ONLINE ham hisoblanadi (navbatdan o'chgan bo'lsa ham).
+        ONLINE QoS0 va saqlanmaydi - o'tkazib yuborilishi mumkin, plata esa umuman
+        qayta yonmagan ham bo'lishi mumkin (Codex #14). Shu sabab 20 s dan keyin
+        har 60 s da STATUS so'raladi: javob bersa, plata aloqada."""
+        t0 = time.time()
+        t_end = t0 + sekund
+        keyingi = t0 + 20
         while time.time() < t_end:
             if beri and getattr(self.tr, "online_ts", 0) >= beri:
                 time.sleep(3)
                 return True
+            if time.time() >= keyingi:
+                keyingi = time.time() + 60
+                try:
+                    self.buyruq("STATUS", ok="STATUS|", timeout=12, urinish=1)
+                    return True
+                except Xato:
+                    pass
+                continue
             try:
                 r = self.tr.q.get(timeout=2)
             except queue.Empty:
@@ -315,31 +329,51 @@ class Boshqaruv:
                 return True
         return False
 
-    def tugashini_kut(self):
-        t_end = time.time() + (60 if self.serial else 240)
-        vaqt_yoq = True
+    def tugashini_kut(self, crc=None, beri=None, tasdiq_s=900):
+        """COMMIT dan keyingi YAKUNIY tekshiruv (Codex #17). Plata qaytib ulanishi,
+        kutilgan versiyada ishlashi, 180 s sinovdan o'tib tasdiqlanishi (upd=yoq)
+        va (crc berilsa) platadagi fayllar CRC i kompyuterdagi bilan bir xilligi
+        tekshiriladi. Birortasi bajarilmasa Xato - skript xato kodi bilan tugaydi."""
+        kutilgan = fw_versiya()
+        beri = beri or time.time() - 5
+        if not self.online_kut(600, beri):
+            raise Xato("plata COMMIT dan keyin 10 daqiqada qaytib ulanmadi")
+        print("Qurilma qayta ulandi. Kutilgan versiya:", kutilgan)
+        t_end = time.time() + tasdiq_s
+        fw = upd = "?"
         while time.time() < t_end:
             try:
-                r = self.tr.q.get(timeout=2)
-            except queue.Empty:
-                r = None
-            if r and r.startswith("ONLINE|"):
-                print("Qurilma qayta ulandi:", r)
-                vaqt_yoq = False
-                break
-            if self.serial:
-                time.sleep(1)
+                r = self.buyruq("STATUS", ok="STATUS|", timeout=15, urinish=1)
+                kv = dict(x.partition("=")[::2] for x in r.split("|")[2:])
+                fw, upd = kv.get("fw", "?"), kv.get("upd", "?")
+                print("  holat: fw={} upd={} up={}".format(fw, upd, kv.get("up", "?")))
+                if fw != kutilgan:
+                    raise Xato("plata fw={} da ishlayapti, kutilgan {} (eski versiyaga qaytgan)".format(fw, kutilgan))
+                if upd == "yoq":
+                    break
+            except Xato as e:
+                if "kutilgan" in str(e):
+                    raise
+                print("  holat o'qilmadi:", e)
+            time.sleep(30)
         else:
-            if not self.serial:
-                print("Qurilma hali qaytib ulanmadi - biroz kutib 'holat' ni tekshiring.")
-                return
-        time.sleep(2)
-        try:
-            self.holat()
-            print("Yangi kod 180 soniya muammosiz ishlasa tasdiqlanadi (holat: upd=yoq).")
-            print("Ishlamasa qurilma 3 yoqilishdan keyin eski kodga o'zi qaytadi.")
-        except Xato as e:
-            print("Holat o'qilmadi:", e)
+            raise Xato("yangi kod {} daqiqada tasdiqlanmadi (fw={} upd={})".format(tasdiq_s // 60, fw, upd))
+        if crc:
+            nomlar = sorted(crc)
+            r = self.buyruq("CRC", ",".join(nomlar), ok="CRC|", timeout=20)
+            qur = dict(x.partition(":")[::2] for x in r.split("|", 1)[1].split(","))
+            mos_emas = [n for n in nomlar if qur.get(n) != crc[n]]
+            if mos_emas:
+                raise Xato("platadagi fayllar mos emas: " + ", ".join(mos_emas))
+        print("TASDIQLANDI: fw={} upd=yoq{}".format(fw, ", {} ta fayl CRC mos".format(len(crc)) if crc else ""))
+        return True
+
+
+def fw_versiya():
+    """Kompyuterdagi main.py dagi FW_VERSION - plata shu versiyada ishlashi kerak."""
+    m = re.search(r'^FW_VERSION = "([^"]+)"', open(os.path.join(ROOT, "esp32_solyarka", "main.py"),
+                                                   encoding="utf-8").read(), re.M)
+    return m.group(1) if m else "?"
 
 
 def prefikslar_list(p):

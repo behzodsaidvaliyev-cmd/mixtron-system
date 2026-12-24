@@ -52,11 +52,31 @@ import os
 import network
 
 
+def _ld_bor(p):
+    try:
+        os.stat(p)
+        return True
+    except OSError:
+        return False
+
+
+def _ld_jurnal(lines):
+    # Jurnal hech qachon "w" bilan joyida qayta yozilmaydi: yozish yarmida tok
+    # o'chsa fayl bo'sh qolib, tiklash ro'yxati yo'qolardi (Codex #05).
+    f = open("upd_pending.tmp", "w")
+    f.write("\\n".join(lines))
+    f.close()
+    os.rename("upd_pending.tmp", "upd_pending.txt")
+
+
 def _upd_rollback():
     # Masofadan yuborilgan yangilanish (upd_pending.txt) tasdiqlanmagan bo'lsa,
     # har yoqilishda sanaladi; 3 urinishdan keyin ham barqaror bo'lmasa ESKI
     # fayllar (*.bak) tiklanadi. Bu tekshiruv qismlar yuklanishidan OLDIN bo'ladi -
     # shuning uchun buzuq qism ham qurilmani o'ldira olmaydi.
+    # 1-qator: 0..3 = sinov urinishi; "P" = COMMIT tugallanmagan (fayllar
+    # almashtirilayotganda uzilgan) - eski va yangi qismlar aralash bo'lishi
+    # mumkin, shuning uchun DARHOL tiklanadi (Codex #01).
     try:
         f = open("upd_pending.txt")
         lines = f.read().split("\\n")
@@ -67,34 +87,58 @@ def _upd_rollback():
         n = int(lines[0])
     except ValueError:
         n = 99
-    if n < 3:
+    if 0 <= n < 3:
         lines[0] = str(n + 1)
-        f = open("upd_pending.txt", "w")
-        f.write("\\n".join(lines))
-        f.close()
+        _ld_jurnal(lines)
         print("[YUKLOVCHI] yangi kod sinovda ({}/3)".format(n + 1))
         return
     print("[YUKLOVCHI] yangi kod barqaror emas - ESKI VERSIYA tiklanmoqda")
+    xato = 0
+    # Har qadam qayta bajarilsa ham bir xil natija beradi: tiklash yarmida tok
+    # o'chsa, keyingi yoqilishda jurnal bo'yicha qolgani davom ettiriladi.
     for ln in lines[1:]:
         if len(ln) < 3:
             continue
         kind, nm = ln[0], ln[2:]
         try:
             if kind == "A":
-                os.remove(nm)
-            else:
-                os.stat(nm + ".bak")        # nusxa yo'q bo'lsa asl faylga tegilmaydi
-                try:
+                if _ld_bor(nm):
                     os.remove(nm)
-                except OSError:
-                    pass
+            elif _ld_bor(nm + ".bak"):     # nusxa yo'q bo'lsa asl faylga tegilmaydi
+                if _ld_bor(nm):
+                    os.remove(nm)
                 os.rename(nm + ".bak", nm)
         except OSError as e:
+            xato += 1
             print("[YUKLOVCHI] tiklashda xato:", nm, e)
+    if xato:
+        # Jurnal saqlanadi: keyingi yoqilishda qayta uriniladi. "98" sinov
+        # urinishi emas - yangi kod uni hech qachon "barqaror" deb tasdiqlamaydi.
+        lines[0] = "98"
+        try:
+            _ld_jurnal(lines)
+        except OSError:
+            pass
+        return
     try:
         os.remove("upd_pending.txt")
     except OSError:
         pass
+
+
+def _ld_xotira_urinish():
+    # Xotira kamligi sababli qayta yuklash kod sinovi hisoblanmaydi (Codex #10):
+    # _upd_rollback bu yoqilishda qo'shgan urinish qaytarib olinadi.
+    try:
+        f = open("upd_pending.txt")
+        lines = f.read().split("\\n")
+        f.close()
+        n = int(lines[0])
+    except (OSError, ValueError):
+        return
+    if 1 <= n <= 3:
+        lines[0] = str(n - 1)
+        _ld_jurnal(lines)
 
 
 _upd_rollback()
@@ -147,6 +191,10 @@ try:
     if _big < 70000 and _n < 6:
         _rtc.memory(bytes((82, _n + 1)))
         print("[YUKLOVCHI] xotira kam - qayta yuklanmoqda ({}/6)".format(_n + 1))
+        try:
+            _ld_xotira_urinish()
+        except Exception as _e:
+            print("[YUKLOVCHI] urinish qaytarilmadi:", _e)
         machine.reset()
     _rtc.memory(b"")
 except Exception as _e:

@@ -75,7 +75,7 @@ MQTT_TOPIC = DEVICE + "/data"
 MQTT_EVENTS_TOPIC = DEVICE + "/events"   # ishlatilmaydi (zavod kodi bilan moslik uchun)
 MQTT_COMMAND_TOPIC = DEVICE + "/command"
 MQTT_REPLY_TOPIC = DEVICE + "/reply"     # masofaviy buyruqlarga javob (logger bu topic'ni o'qimaydi)
-FW_VERSION = "3.8"                       # masofadan ko'rinadi (STATUS)
+FW_VERSION = "3.9"                       # masofadan ko'rinadi (STATUS)
 WIFI_EXTRA_FILE = "wifi_extra.json"      # zaxira WiFi tarmoqlari [[ssid, parol], ...]
 WIFI_EXTRA_MAX = 5
 UPD_PENDING_FILE = "upd_pending.txt"     # tasdiqlanmagan kod yangilanishi (yuklovchi app.py ham o'qiydi)
@@ -120,6 +120,7 @@ BOOT_SAFE_WINDOW_S = 5
 
 # Daqiqada bitta qator: 1500 qator = ~25 soat internetsiz ishlash
 EVENTS_QUEUE_MAX_LINES = 1500
+FLUSH_BUDGET_S = 20          # navbat yuborishga bir siklda ajratiladigan vaqt
 PRINT_DATA_LINES = True
 
 LED_ENABLED = True
@@ -333,7 +334,9 @@ def _replace(src, dst):
         os.rename(src, dst)
         return
     except OSError:
-        pass
+        # Manba yo'q bo'lsa xato SHU yerda chiqadi: aks holda pastda mavjud
+        # dst o'chirilib, asl nusxa ham yo'qolardi (Codex #09).
+        os.stat(src)
     try:
         os.remove(dst)
     except OSError:
@@ -548,6 +551,32 @@ def time_is_valid():
     hisobotlarni butunlay buzadi. Shu sabab vaqt haqiqiyligi tekshiriladi."""
     # 2025-01-01 (MicroPython epoch'ida) dan katta bo'lsa - haqiqiy vaqt
     return time.time() > 789000000
+
+
+_OYLAR = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def time_from_http(resp):
+    """Broker WebSocket javobidagi "Date:" sarlavhasidan soatni o'rnatadi.
+    Zavod tarmog'i NTP'ni (UDP 123) to'sib qo'ysa ham TLS 443 ochiq - shunda
+    vaqt MQTT ulanishi bilan birga keladi (Codex #03). Aniqlik ~1 s."""
+    try:
+        for ln in resp.decode().split("\r\n"):
+            if ln[:5].lower() != "date:":
+                continue
+            p = ln[5:].split()                  # Wed, 24 Dec 2026 10:00:00 GMT
+            y, mon, d = int(p[3]), _OYLAR.index(p[2][:3].lower()) + 1, int(p[1])
+            hh, mm, ss = (int(x) for x in p[4].split(":"))
+            mp = time.mktime((y, mon, d, hh, mm, ss, 0, 0))
+            if not (MIN_VALID_TIME_S <= mp + UNIX_EPOCH_OFFSET <= MAX_VALID_TIME_S):
+                print("[TIME] HTTP vaqti ishonchsiz - rad etildi:", ln)
+                return False
+            machine.RTC().datetime((y, mon, d, time.localtime(mp)[6], hh, mm, ss, 0))
+            print("[TIME] vaqt broker javobidan olindi (UTC):", time.localtime())
+            return True
+    except Exception as e:
+        print("[TIME] HTTP vaqti o'qilmadi:", e)
+    return False
 
 
 def sync_time():
@@ -1090,6 +1119,8 @@ class WSMQTTClient(MQTTClient):
             raise OSError("ws: upgrade rad etildi: " + resp.split(b"\r\n", 1)[0].decode())
         self.sock = ws
         print("[WS] upgrade qabul qilindi")
+        if not time_is_valid():
+            time_from_http(resp)
         # Quyidagi - umqtt.simple connect() dagi CONNECT paketi (o'zgarishsiz).
         premsg = bytearray(b"\x10\0\0\0\0\0")
         msg = bytearray(b"\x04MQTT\x04\x02\0\0")
@@ -1125,8 +1156,11 @@ _broker_fails = 0
 _fallback_since = 0     # zaxira brokerga qachon o'tilgan (uptime_s)
 
 
+_mqtt_ok_once = False      # shu yoqilishda MQTT kamida bir marta ulandimi
+
+
 def mqtt_connect():
-    global _broker_idx, _broker_fails, _fallback_since
+    global _broker_idx, _broker_fails, _fallback_since, _mqtt_ok_once
     if not CONFIG_OK:
         raise RuntimeError("mqtt_config.json yo'q/buzuq - MQTT ishlamaydi")
     brokers = ((OWN_BROKER, OWN_PORT), (MQTT_BROKER, MQTT_PORT))
@@ -1142,6 +1176,7 @@ def mqtt_connect():
             print("[MQTT] boshqa brokerga o'tiladi:", brokers[_broker_idx][0])
         raise
     _broker_fails = 0
+    _mqtt_ok_once = True
     return client
 
 
@@ -1327,10 +1362,22 @@ def _queue_line_count():
 
 
 _boot_ticks = time.ticks_ms()
+_up_s = 0                    # yoqilgandan beri o'tgan soniya (jamlanadi)
+_up_last = _boot_ticks
 
 
 def uptime_s():
-    return time.ticks_diff(time.ticks_ms(), _boot_ticks) // 1000
+    # ticks_ms ~12.4 kunda aylanadi va ticks_diff faqat yarim davr (~6.2 kun)
+    # gacha to'g'ri. Boshlang'ich nuqtaga nisbatan hisoblansa, 6 kundan keyin
+    # uptime manfiy bo'lardi (Codex #11). Shuning uchun qisqa farqlar jamlanadi:
+    # funksiya har aylanishda chaqiriladi, farq hech qachon yarim davrga yetmaydi.
+    global _up_s, _up_last
+    d = time.ticks_diff(time.ticks_ms(), _up_last)
+    if d >= 1000:
+        k = d // 1000
+        _up_s += k
+        _up_last = time.ticks_add(_up_last, k * 1000)
+    return _up_s
 
 
 def _next_boot_id():
@@ -1391,6 +1438,49 @@ def _trim_queue(keep_last):
         pass
 
 
+_boot_anchor = {}      # oldingi yoqilish raqami (str) -> (oxirgi o'lchov unix vaqti, o'shandagi uptime)
+
+
+def _boot_anchors():
+    """Navbatdagi OLDINGI yoqilishlarga tegishli vaqtsiz o'lchovlar uchun
+    tayanch nuqtalar. Qurilma o'chiq turgan vaqtni bilmaydi, shuning uchun
+    yoqilishlar orasidagi tanaffus 1 s deb olinadi: sanalar biroz oldinga
+    siqiladi, lekin tartib saqlanadi, takrorlanmaydi va kelajakka o'tmaydi."""
+    sp = {}
+    order = []
+    try:
+        with open(EVENTS_QUEUE_FILE) as f:
+            for line in f:
+                p = line.strip().split("|")
+                if len(p) < 5:
+                    continue
+                try:
+                    up = -int(p[1])
+                    same = int(p[4]) == BOOT_ID
+                except ValueError:
+                    continue
+                if up <= 0 or same:
+                    continue
+                s = sp.get(p[4])
+                if s is None:
+                    sp[p[4]] = [up, up]
+                    order.append(p[4])
+                else:
+                    if up < s[0]:
+                        s[0] = up
+                    if up > s[1]:
+                        s[1] = up
+    except OSError:
+        return {}
+    out = {}
+    end = int(time.time() + UNIX_EPOCH_OFFSET) - uptime_s() - 1
+    for b in reversed(order):
+        mn, mx = sp[b]
+        out[b] = (end, mx)
+        end -= mx - mn + 1
+    return out
+
+
 def _resolve_event_time(line):
     """Manfiy vaqtli (oflayn yozilgan) voqeani haqiqiy sanaga aylantiradi.
     Vaqt hali sozlanmagan bo'lsa None qaytaradi - voqea navbatda qoladi."""
@@ -1423,6 +1513,13 @@ def _resolve_event_time(line):
         age = uptime_s() + ts        # ts manfiy: yozilganidan beri o'tgan vaqt
         if age < 0:
             age = 0
+    elif len(parts) >= 5 and _boot_anchor.get(parts[4]):
+        # Oldingi yoqilish: o'sha yoqilish ichidagi tartib va oraliqlar
+        # saqlanadi (Codex #03). Ilgari hammasi bitta vaqt olib, logger
+        # (qurilma, vaqt) takror deb ularni tashlab yuborardi.
+        end, mx = _boot_anchor[parts[4]]
+        parts[1] = str(end - (mx + ts))
+        return "|".join(parts[:4] + parts[5:])
     else:
         # Orada qayta yuklangan: qurilmada soat yo'q, u o'chiq turgan vaqtni
         # bilolmaydi. Lekin bitta narsa ANIQ - voqea joriy yoqilishdan OLDIN
@@ -1448,11 +1545,17 @@ def flush_event_queue(client):
     bir xil: qatorma-qator, xato bo'lsa qolganlari saqlanadi)."""
     if not _exists(EVENTS_QUEUE_FILE) or client is None:
         return client
+    global _boot_anchor
     if not time_is_valid():
         sync_time()
+    valid = time_is_valid()
+    _boot_anchor = _boot_anchors() if valid else {}
     sent = 0
     kept = 0
     failed = False
+    # Bir chaqiruvda ko'pi bilan shuncha soniya yuboriladi (Codex #12): to'la
+    # navbat (1500 qator) bir siklda yuborilsa, o'lchash daqiqalab to'xtardi.
+    t_end = uptime_s() + FLUSH_BUDGET_S
     tmp = EVENTS_QUEUE_FILE + ".tmp"
     try:
         with open(EVENTS_QUEUE_FILE) as src, open(tmp, "w") as dst:
@@ -1460,8 +1563,11 @@ def flush_event_queue(client):
                 line = line.strip()
                 if not line:
                     continue
-                if failed:
-                    dst.write(line + "\n")
+                if failed or uptime_s() >= t_end:
+                    # Vaqt aniq bo'lsa, qolgan qator haqiqiy sana bilan saqlanadi:
+                    # keyingi urinishda tayanch nuqta o'zgarsa ham sanasi o'zgarmaydi.
+                    out = _resolve_event_time(line) if valid else None
+                    dst.write((out or line) + "\n")
                     kept += 1
                     continue
                 feed_wdt()
@@ -1480,7 +1586,7 @@ def flush_event_queue(client):
                     print("[NAVBAT] yuborishda xato:", e)
                     client = mqtt_close(client)
                     failed = True
-                    dst.write(line + "\n")
+                    dst.write((out if valid else line) + "\n")
                     kept += 1
         _replace(tmp, EVENTS_QUEUE_FILE)
         if kept == 0:
@@ -1538,6 +1644,16 @@ def yotiq_hajm_l(D, L, h):
     return seg * L / 1000.0
 
 
+def _sozlama_saqla(yangi):
+    """Avval faylga, muvaffaqiyatli bo'lsagina ishlayotgan sozlamaga (Codex #04):
+    aks holda xato qaytsa ham RAM'dagi qiymat o'zgarib, qayta yoqilganda eskisi
+    qaytardi - ko'rsatkich va fayl bir-biriga mos kelmasdi."""
+    cfg = dict(sozlama)
+    cfg.update(yangi)
+    _atomic_write(SOZLAMA_FILE, ujson.dumps(cfg))
+    sozlama.update(yangi)
+
+
 def litr_hisobla(masofa):
     """(sath_sm, litr, foiz). "tik" bochkada 1 sm sath doim bir xil hajm;
     "yotiq" bochkada hajm sathga nochiziqli (yotiq silindr formulasi)."""
@@ -1545,22 +1661,34 @@ def litr_hisobla(masofa):
     if sozlama.get("shakl") == "yotiq":
         D = sozlama["diametr_sm"]
         sath = min(max(sozlama["sensor_sm"] - masofa, 0.0), D)
-        litr = int(round(yotiq_hajm_l(D, sozlama["uzunlik_sm"], sath) / LITR_QADAM)) * LITR_QADAM
-        foiz = int(round(litr * 100 / cap)) if cap > 0 else 0
-        return sath, litr, foiz
+        return (sath,) + _litr_foiz(yotiq_hajm_l(D, sozlama["uzunlik_sm"], sath), cap)
     lpcm = sozlama["litr_sm"]
     sath = sozlama["sensor_sm"] - masofa
     if sath < 0:
         sath = 0.0
     if lpcm > 0 and sath > cap / lpcm:
         sath = cap / lpcm
-    litr = int(round(sath * lpcm / LITR_QADAM)) * LITR_QADAM
-    foiz = int(round(litr * 100 / cap)) if cap > 0 else 0
-    return sath, litr, foiz
+    return (sath,) + _litr_foiz(sath * lpcm, cap)
+
+
+def _litr_foiz(hajm, cap):
+    """Foiz YAXLITLANMAGAN hajmdan, ikkalasi ham sig'imdan oshmaydi (Codex #16):
+    16 l bochkada 16 l -> 20 l ga yaxlitlanib 125% chiqardi."""
+    if cap > 0 and hajm > cap:
+        hajm = cap
+    litr = int(round(hajm / LITR_QADAM)) * LITR_QADAM
+    if cap > 0 and litr > cap:
+        litr = int(cap)
+    foiz = int(round(hajm * 100 / cap)) if cap > 0 else 0
+    return litr, min(foiz, 100)
 
 
 def live_add(s):
     global _live_ts
+    # 30 s dan ko'p tanaffus: eski namunalar tashlanadi (Codex #15), aks holda
+    # bitta yangi namuna butun eski medianani "yangi" deb qaytarardi.
+    if _live and uptime_s() - _live_ts >= 30:
+        _live.clear()
     _live.append(s)
     if len(_live) > LIVE_SAMPLES:
         _live.pop(0)
@@ -1654,9 +1782,8 @@ def _set_sozlama(q):
         return {"ok": False, "xato": "Raqamlarni to'g'ri kiriting"}
     if not (30 <= yangi["sensor_sm"] <= 450 and 1 <= yangi["litr_sm"] <= 500 and 10 <= yangi["sigim"] <= 100000):
         return {"ok": False, "xato": "Qiymat chegaradan tashqarida"}
-    sozlama.update(yangi)
     try:
-        _atomic_write(SOZLAMA_FILE, ujson.dumps(sozlama))
+        _sozlama_saqla(yangi)
     except Exception as e:
         return {"ok": False, "xato": "Saqlab bo'lmadi: " + str(e)}
     _cfg_dirty = True
@@ -1825,16 +1952,26 @@ def confirm_update_stable():
     try:
         with open(UPD_PENDING_FILE) as f:
             lines = f.read().split("\n")
-        # "0" = COMMIT shu yoqilishda qilingan, yangi kod hali ishga tushmagan
-        # (qayta yuklanish kutilmoqda). Uni tasdiqlab bo'lmaydi (18.12 xato).
-        if lines[0].strip() == "0":
+        # Faqat sinov urinishi (1..3) tasdiqlanadi. "0" = COMMIT shu yoqilishda
+        # qilingan, yangi kod hali ishga tushmagan (18.12 xato); "P" = COMMIT
+        # tugallanmagan; 98/99 = tiklash kutilmoqda - bularda .bak o'chsa,
+        # qaytish yo'li yo'qoladi.
+        if lines[0].strip() not in ("1", "2", "3"):
             return
-        for ln in lines[1:]:
-            if len(ln) > 2:
-                _safe_remove(ln[2:] + ".bak")
-    except Exception:
-        pass
-    _safe_remove(UPD_PENDING_FILE)
+    except Exception as e:
+        print("[UPD] jurnal o'qilmadi:", e)
+        return
+    # Jurnal AVVAL o'chadi, keyin .bak lar: teskari tartibda o'rtada uzilsa,
+    # keyinroq tiklash yarim nusxalar bilan aralash to'plam yasardi. Qolib
+    # ketgan .bak zararsiz - keyingi COMMIT ularni o'zi tozalaydi.
+    try:
+        os.remove(UPD_PENDING_FILE)
+    except OSError as e:
+        print("[UPD] jurnal o'chmadi:", e)
+        return
+    for ln in lines[1:]:
+        if len(ln) > 2:
+            _safe_remove(ln[2:] + ".bak")
     print("[UPD] yangilanish barqaror deb tasdiqlandi")
 
 
@@ -1845,8 +1982,7 @@ def _cmd_set_cfg(rest):
     if not (30 <= yangi["sensor_sm"] <= 450 and 1 <= yangi["litr_sm"] <= 500
             and 10 <= yangi["sigim"] <= 100000):
         raise ValueError("qiymat chegaradan tashqarida")
-    sozlama.update(yangi)
-    _atomic_write(SOZLAMA_FILE, ujson.dumps(sozlama))
+    _sozlama_saqla(yangi)
     _cfg_dirty = True
     _reply("OK|SET_CFG|" + cfg_line())
 
@@ -1854,8 +1990,7 @@ def _cmd_set_cfg(rest):
 def _cmd_set_pin(rest):
     if len(rest) < 4 or "|" in rest:
         raise ValueError("PIN kamida 4 belgi, '|' bo'lmasin")
-    sozlama["pin"] = rest
-    _atomic_write(SOZLAMA_FILE, ujson.dumps(sozlama))
+    _sozlama_saqla({"pin": rest})
     _reply("OK|SET_PIN")
 
 
@@ -1933,13 +2068,46 @@ def _cmd_crc(rest):
 
 _put_crc = 0
 _put_size = 0
+_put_last = None             # oxirgi tugagan fayl: (nom, bo'laklar, hajm, crc)
+PUT_OK_FILE = "put_ok.txt"   # TO'LIQ qabul qilingan .new fayllar: "nom hajm" (qayta yonishdan o'tadi)
+
+
+def _put_ok_read():
+    d = {}
+    try:
+        with open(PUT_OK_FILE) as f:
+            for ln in f:
+                p = ln.split()
+                if len(p) == 2:
+                    d[p[0]] = int(p[1])
+    except (OSError, ValueError):
+        pass
+    return d
+
+
+def _put_ok_write(d):
+    if d:
+        _atomic_write(PUT_OK_FILE, "".join("{} {}\n".format(k, v) for k, v in d.items()))
+    else:
+        _safe_remove(PUT_OK_FILE)
+
+
+def _new_ok(fn, ok):
+    """.new fayl shu yangilanishda OXIRIGACHA qabul qilinganmi (Codex #06):
+    chala qolgan yoki eski sessiyadan qolgan .new COMMIT'ga kirmasligi kerak."""
+    if fn not in ok:
+        return False
+    try:
+        return os.stat(fn + ".new")[6] == ok[fn]
+    except OSError:
+        return False
 
 
 def _cmd_put(rest):
     # CRC/hajm bo'laklar kelayotganda RAM'da hisoblanadi: PUTDONE oldidan
     # faylni qayta o'qish MicroPython heap'ini IDF hisobidan kengaytirib,
     # keyingi TLS yozishni qotirardi (18.12 sinov).
-    global _put_name, _put_next, _put_ts, _put_crc, _put_size
+    global _put_name, _put_next, _put_ts, _put_crc, _put_size, _put_last
     fn, idx, n, b64 = rest.split("|", 3)
     idx = int(idx)
     n = int(n)
@@ -1950,12 +2118,21 @@ def _cmd_put(rest):
         st = os.statvfs("/")
         if st[1] * st[3] < 150000:
             raise ValueError("flesh xotirasi yetmaydi")
+        ok = _put_ok_read()
+        if fn in ok:                # fayl qaytadan yuborilmoqda: eski belgi AVVAL o'chadi
+            del ok[fn]
+            _put_ok_write(ok)
         with open(tmp, "wb"):
             pass
         _put_name = fn
         _put_next = 0
         _put_crc = 0
         _put_size = 0
+    if fn != _put_name and _put_last and _put_last[0] == fn and _put_last[1] == n and idx == n - 1:
+        # PUTDONE javobi yo'qolib, oxirgi bo'lak qayta keldi (Codex #14): fayl
+        # allaqachon to'liq - natija qayta yuboriladi, NAK emas.
+        _reply("PUTDONE|{}|{}|{:08x}".format(fn, _put_last[2], _put_last[3]))
+        return
     if fn != _put_name or idx > _put_next:
         _reply("NAK|{}|{}".format(fn, _put_next if fn == _put_name else 0))
         return
@@ -1974,6 +2151,10 @@ def _cmd_put(rest):
     _put_ts = uptime_s()
     if idx >= n - 1:
         _put_name = None
+        ok = _put_ok_read()
+        ok[fn] = _put_size
+        _put_ok_write(ok)
+        _put_last = (fn, n, _put_size, _put_crc & 0xFFFFFFFF)
         _reply("PUTDONE|{}|{}|{:08x}".format(fn, _put_size, _put_crc & 0xFFFFFFFF))
     else:
         _reply("ACK|{}|{}".format(fn, idx))
@@ -1981,22 +2162,26 @@ def _cmd_put(rest):
 
 def _commit_plan(fl):
     yangilar = 0
+    ok = _put_ok_read()
+    yangi = []
     for fn in fl:
         if not _name_ok(fn):
             raise ValueError("fayl nomi ruxsat etilmagan: " + fn)
-        if _exists(fn + ".new"):
+        if _new_ok(fn, ok):
             yangilar += 1
-        elif not _exists(fn):
-            raise ValueError("fayl yo'q: " + fn)
+            yangi.append(fn)
+        else:
+            _safe_remove(fn + ".new")       # chala / eski .new - qo'llanmaydi
+            if not _exists(fn):
+                raise ValueError("fayl yo'q: " + fn)
     if not yangilar:
         raise ValueError("yangi fayl yuborilmagan")
     plan = []
     for fn in os.listdir():
         if _name_ok(fn) and fn[0] == "q" and fn not in fl:
             plan.append("D " + fn)          # ro'yxatda yo'q eski qism
-    for fn in fl:
-        if _exists(fn + ".new"):
-            plan.append(("R " if _exists(fn) else "A ") + fn)
+    for fn in yangi:
+        plan.append(("R " if _exists(fn) else "A ") + fn)
     return plan, yangilar
 
 
@@ -2010,7 +2195,7 @@ def _loader_name():
 
 
 def _cmd_commit(rest):
-    global _put_name
+    global _put_name, _put_last
     if _exists(UPD_PENDING_FILE):
         raise ValueError("oldingi yangilanish hali tasdiqlanmagan")
     plan, yangilar = _commit_plan([x for x in rest.split(",") if x])
@@ -2021,27 +2206,47 @@ def _cmd_commit(rest):
         # import paytida xato bersa, main.py app_prev.py ni ishga tushiradi va
         # u (har qanday yuklovchi kabi) .bak dan app.py ni qaytaradi.
         _copy_file("app.py", APP_PREV)
-    # Belgi AVVAL yoziladi: o'rtada quvvat o'chsa ham yuklovchi tiklay oladi
-    _atomic_write(UPD_PENDING_FILE, "0\n" + "\n".join(plan) + "\n")
+    # Oldingi uzilishdan qolgan .bak lar jurnaldan OLDIN o'chiriladi: tiklashda
+    # ular "asl nusxa" deb olinmasin.
     for ln in plan:
-        fn = ln[2:]
-        if ln[0] == "D":
-            _replace(fn, fn + ".bak")
-        else:
+        _safe_remove(ln[2:] + ".bak")
+    # Jurnal AVVAL "P" (tugallanmagan) bilan yoziladi. Shu holatda tok o'chsa
+    # yoki xato chiqsa, yuklovchi keyingi yoqilishda aralash to'plamni ishga
+    # tushirmaydi - darhol eski fayllarni tiklaydi (Codex #01).
+    body = "\n".join(plan) + "\n"
+    _atomic_write(UPD_PENDING_FILE, "P\n" + body)
+    try:
+        # 1) hamma zaxira nusxalar (har biri .tmp orqali - .bak doim to'liq)
+        for ln in plan:
             if ln[0] == "R":
-                _copy_file(fn, fn + ".bak")
-            _replace(fn + ".new", fn)
+                _copy_file(ln[2:], ln[2:] + ".bak")
+        # 2) almashtirish
+        for ln in plan:
+            fn = ln[2:]
+            if ln[0] == "D":
+                _replace(fn, fn + ".bak")
+            else:
+                _replace(fn + ".new", fn)
+        # 3) hammasi joyida - endi sinov boshlanishi mumkin
+        _atomic_write(UPD_PENDING_FILE, "0\n" + body)
+    except Exception:
+        _later_reboot()             # yuklovchi "P" ni ko'rib eski to'plamni tiklaydi
+        raise
+    _safe_remove(PUT_OK_FILE)
     _put_name = None
+    _put_last = None
     _reply("OK|COMMIT|{}".format(yangilar))
     _later_reboot()
 
 
 def _cmd_abort(rest):
-    global _put_name
+    global _put_name, _put_last
     _put_name = None
     for fn in os.listdir():
         if fn.endswith(".new"):
             _safe_remove(fn)
+    _safe_remove(PUT_OK_FILE)
+    _put_last = None
     _reply("OK|ABORT")
 
 
@@ -2308,7 +2513,12 @@ def main():
         else:
             led_update(LED_OK)
 
-        if boot_mono is not None and uptime_s() - boot_mono >= OTA_STABLE_AFTER_S:
+        # Masofadan yuborilgan kod faqat 180 s ishlab, MQTT'ga kamida bir marta
+        # ULANGANDAN keyin tasdiqlanadi (Codex #08): aks holda boshqaruv
+        # aloqasini buzadigan kod "barqaror" deb qolib, plata faqat USB bilan
+        # tuzalardi. Aloqa bo'lmasa jurnal turadi - o'lchash davom etadi.
+        if (boot_mono is not None and uptime_s() - boot_mono >= OTA_STABLE_AFTER_S
+                and (_mqtt_ok_once or not _exists(UPD_PENDING_FILE))):
             boot_mono = None
             confirm_ota_stable()
             confirm_update_stable()

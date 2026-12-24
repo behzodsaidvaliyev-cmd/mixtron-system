@@ -18,9 +18,10 @@ if _kb <= 70000 and _kn < 8:
         _kf.close()
         if int(_kl[0]) > 0:
             _kl[0] = str(int(_kl[0]) - 1)
-            _kf = open("upd_pending.txt", "w")
+            _kf = open("upd_pending.tmp", "w")
             _kf.write("\n".join(_kl))
             _kf.close()
+            os.rename("upd_pending.tmp", "upd_pending.txt")
     except Exception:
         pass
     print("[KOPRU] heap oldin kengaygan:", _kb, "- qayta yuklash", _kn + 1)

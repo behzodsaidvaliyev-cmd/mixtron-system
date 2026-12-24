@@ -15,7 +15,7 @@ q11.py da izoh yo'q (izoh ham kompilyatsiya qilinib heap'ni kengaytiradi). Heap
 ko'prikdan oldin kengayib ulgursa (~4 dan 1-2), q11 platani 8 martagacha qayta
 yuklaydi (RTC K1..K8) va upd_pending hisobini qaytaradi - aks holda 3.0
 yuklovchisi 3 yonishdan keyin ko'prikni bekor qiladi (22.12 da shunday bo'lgan).
-Ishlatish: python tools/eski_yangila.py QURILMA PAPKA 0 1500  (holat: tools/ey_holat.json)
+Ishlatish: python tools/eski_yangila.py QURILMA PAPKA 0 1500  (holat: tools/ey_holat_<QURILMA>.json)
 """
 import os, re, sys, time, json, zlib, base64
 
@@ -177,11 +177,20 @@ def main():
     # keyingi javob qotadi -> faqat PUT yuboriladi. Tayyor fayllar PUTDONE dan
     # lokal holat fayliga yoziladi (.new platada qayta yonishda saqlanadi).
     t0 = time.time()
-    holat_f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ey_holat.json")
+    # Holat har plata uchun ALOHIDA fayl (Codex #07): umumiy fayl bo'lsa,
+    # 1-platadan keyin 2-platada ko'prik va fayllar "tayyor" deb tashlab
+    # ketilardi. Ichida yuborilayotgan to'plam izi ham bor: kod o'zgargan
+    # bo'lsa eski holat ishlatilmaydi.
+    holat_f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ey_holat_{}.json".format(QUR))
     fayllar = sorted(f for f in os.listdir(uzoq.QISMLAR) if re.fullmatch(r"q\d\d\.py", f)) + ["sahifa.html"]
     local = {f: open(os.path.join(uzoq.QISMLAR, f), "rb").read() for f in fayllar}
     lcrc = {f: "{:08x}".format(zlib.crc32(d) & 0xFFFFFFFF) for f, d in local.items()}
+    iz = "{:08x}".format(zlib.crc32((",".join(lcrc[f] for f in fayllar) + open(KOPRU, "rb").read().hex()).encode()) & 0xFFFFFFFF)
     tayyor = json.load(open(holat_f)) if os.path.exists(holat_f) else {}
+    if tayyor.get("_qur") != QUR or tayyor.get("_iz") != iz:
+        if tayyor:
+            log("holat fayli boshqa plata/kodga tegishli - boshidan boshlanadi")
+        tayyor = {"_qur": QUR, "_iz": iz}
     kopru(tayyor, lambda: json.dump(tayyor, open(holat_f, "w")), t0)
     qayta_yonish = 0
     while True:
@@ -203,8 +212,14 @@ def main():
                 sys.exit("plata 25 daqiqada qaytmadi")
             log("plata qaytdi")
     log("hammasi yuborildi ({:.0f} s, {} marta uzildi). COMMIT...".format(time.time() - t0, qayta_yonish))
+    beri = time.time() - 5
     b.buyruq("COMMIT", ",".join(fayllar), ok="OK|COMMIT", urinish=1, timeout=25)
-    b.tugashini_kut()
+    os.remove(holat_f)          # COMMIT qabul qilindi - keyingi ishga tushish toza boshlanadi
+    try:
+        # 3.0 dan keyin yuklovchi hali eski: app.py ni keyin "uzoq yangila" almashtiradi
+        b.tugashini_kut(lcrc, beri)
+    except uzoq.Xato as e:
+        sys.exit("YAKUNIY TEKSHIRUV O'TMADI: {}".format(e))
     log("jami {:.0f} s".format(time.time() - t0))
 
 main()
