@@ -71,7 +71,10 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-def onlayn_kut(beri, sekund=1500):
+def onlayn_kut(beri, sekund=8100):
+    # 3.0 TLS ga xotira topolmay qolsa (MPI_ALLOC_FAILED) o'zi faqat 30 daqiqa,
+    # yana ulanolmasa 60 daqiqa aloqasizlikdan keyin qayta yonadi (27.12 da shunday
+    # bo'lgan). Shu ikkalasidan uzunroq kutiladi; kutish plataga zarar qilmaydi.
     # ONLINE xabari (QoS0, saqlanmaydi) o'tkazib yuborilishi mumkin: kompyuter
     # MQTT ulanishi o'sha payt uzilgan bo'lsa yoki plata xato aniqlanishidan
     # oldin qayta yongan bo'lsa. Shuning uchun 5 daqiqa jimlikdan keyin har
@@ -146,7 +149,7 @@ def kopru(tayyor, saqla, t0):
             except uzoq.Xato:
                 # javob yo'qolgan bo'lishi mumkin: plata qaytgach upd= dan bilamiz
                 if not onlayn_kut(time.time() - 1):
-                    sys.exit("plata 25 daqiqada qaytmadi")
+                    sys.exit("plata 2 soatda qaytmadi - shu buyruqni qayta bering, qolgan joyidan davom etadi")
                 if upd_holat() in ("yoq", "?"):
                     raise
             tayyor["_kopru"] = "commit"
@@ -154,7 +157,7 @@ def kopru(tayyor, saqla, t0):
         except uzoq.Xato as e:
             log("XATO (ko'prik):", e, "- plata qayta ulanishini kutyapman")
             if not onlayn_kut(time.time() - 1):
-                sys.exit("plata 25 daqiqada qaytmadi")
+                sys.exit("plata 2 soatda qaytmadi - shu buyruqni qayta bering, qolgan joyidan davom etadi")
     # qayta yonish + 180 s tasdiq (eski kod upd_pending ni shunda o'chiradi)
     t_end = time.time() + 900
     time.sleep(60)
@@ -189,7 +192,7 @@ def oldingilar(fayllar, hajm):
         except uzoq.Xato as e:
             log("fayllar ro'yxati olinmadi:", e, "- plata qayta ulanishini kutyapman")
             if not onlayn_kut(time.time() - 1):
-                sys.exit("plata 25 daqiqada qaytmadi")
+                sys.exit("plata 2 soatda qaytmadi - shu buyruqni qayta bering, qolgan joyidan davom etadi")
     return fayllar
 
 
@@ -241,7 +244,7 @@ def main():
             qayta_yonish += 1
             log("XATO:", e, "- plata qayta ulanishini kutyapman")
             if not onlayn_kut(time.time() - 1):
-                sys.exit("plata 25 daqiqada qaytmadi")
+                sys.exit("plata 2 soatda qaytmadi - shu buyruqni qayta bering, qolgan joyidan davom etadi")
             log("plata qaytdi")
     log("hammasi yuborildi ({:.0f} s, {} marta uzildi). COMMIT...".format(time.time() - t0, qayta_yonish))
     beri = time.time() - 5
