@@ -656,92 +656,132 @@ def _median3(qiymatlar):
     return [qiymatlar[0]] + [_median(qiymatlar[i - 1:i + 2]) for i in range(1, n - 1)] + [qiymatlar[-1]]
 
 
-def solyarka_voqealar_hisobla(seriya, min_l=SOLYARKA_HODISA_MIN_L, oraliq_s=SOLYARKA_ORALIQ_S):
-    """seriya = [(ts, litr_float)] vaqt bo'yicha tartiblangan.
-    Qaytaradi [{tur, t0, t1, l0, l1, litr, oraliq, davom}]: litr pasaysa "chiqim", ko'tarilsa "kirim".
-    Hodisa - darajaning min_l dan katta davomli o'zgarishi; daraja 2 bo'lak (10 daq) o'zgarmasa tugaydi."""
-    if len(seriya) < 2:
-        return []
+# Quyilmasa bochkada solyarka ko'paymaydi. Shuning uchun kirim - faqat katta va saqlanib qolgan
+# ko'tarilish; qolgan hamma ko'tarilishlar (to'lqin, harorat, datchik) tebranish deb tekislanadi.
+SOLYARKA_KIRIM_MIN_L = 100.0
+SOLYARKA_KIRIM_MIN_SM = 3.0   # yotiq bochka o'rtasida 1 sm ~67 L: litr chegarasining o'zi yetmaydi
+SOLYARKA_KIRIM_OYNA_S = 3600  # ko'tarilish shu vaqt ichida o'lchanadi va keyin ham shuncha vaqt tekshiriladi
+SOLYARKA_BOSHGA_YAQIN_L = 150.0  # shundan kam qolgan bo'lsa, keyingi "0 litr" - rostdan bo'sh bochka
+
+
+def _kamayuvchi(qiymatlar):
+    """Ketma-ketlikka eng yaqin o'smaydigan chiziq (PAVA): pasayib qaytgan tebranish o'rtachalanadi."""
+    bloklar = []
+    for v in qiymatlar:
+        bloklar.append((v, 1))
+        while len(bloklar) > 1 and bloklar[-2][0] < bloklar[-1][0]:
+            v2, n2 = bloklar.pop()
+            v1, n1 = bloklar.pop()
+            bloklar.append(((v1 * n1 + v2 * n2) / (n1 + n2), n1 + n2))
+    return [v for v, n in bloklar for _ in range(n)]
+
+
+def solyarka_kirimlar(seriya):
+    """seriya = [(ts, litr, sath_sm)]. Quyishlar: [(a, b)] - a quyishdan oldingi, b undan keyingi indeks."""
+    n = len(seriya)
     out = []
-
-    def yop(f, davom=False):
-        d = f["l1"] - f["l0"]
-        if abs(d) >= min_l:
-            out.append({"tur": "kirim" if d > 0 else "chiqim", "t0": f["t0"], "t1": f["t1"],
-                        "l0": f["l0"], "l1": f["l1"], "litr": abs(d), "oraliq": f["oraliq"], "davom": davom})
-
-    base_t, base_l = seriya[0]
-    faol = None
-    for t, l in seriya[1:]:
-        if faol:
-            if t - faol["t1"] > oraliq_s:            # aloqa uzilgan oraliq: hodisani shu yerda yopamiz
-                yop(faol)
-                faol = None
-                base_t, base_l = t, l
-                continue
-            yon = faol["yon"]
-            if (l - faol["l1"]) * yon > 0 and abs(l - faol["l1"]) >= min_l * 0.5:
-                faol["t1"], faol["l1"], faol["tinch"] = t, l, 0
-                continue
-            if (faol["l1"] - l) * yon >= min_l:       # teskari tomonga yurdi: eskisini yopib, yangisini boshlaymiz
-                yop(faol)
-                base_t, base_l = faol["t1"], faol["l1"]
-                faol = None
-            else:
-                faol["tinch"] += 1
-                if faol["tinch"] >= 2:
-                    yop(faol)
-                    base_t, base_l = faol["t1"], faol["l1"]
-                    faol = None
-                else:
-                    continue
-        # tinch holat: daraja bazadan min_l ga siljisa hodisa boshlanadi
-        if t - base_t > oraliq_s and abs(l - base_l) >= min_l:
-            # o'lchovsiz uzun oraliqda daraja o'zgargan - aniq vaqt noma'lum, oraliq sifatida yozamiz
-            f = {"t0": base_t, "l0": base_l, "t1": t, "l1": l, "oraliq": True}
-            yop(f)
-            base_t, base_l = t, l
-        elif abs(l - base_l) >= min_l:
-            faol = {"yon": 1 if l > base_l else -1, "t0": base_t, "l0": base_l,
-                    "t1": t, "l1": l, "tinch": 0, "oraliq": False}
+    i = 0
+    while i < n - 1:
+        # keyingi o'lchov uzilishdan keyin kelgan bo'lsa ham u oynaga kiradi
+        j = i + 1
+        while j + 1 < n and seriya[j + 1][0] - seriya[i][0] <= SOLYARKA_KIRIM_OYNA_S:
+            j += 1
+        b = max(range(i + 1, j + 1), key=lambda k: seriya[k][1])
+        if (seriya[b][1] - seriya[i][1] < SOLYARKA_KIRIM_MIN_L
+                or seriya[b][2] - seriya[i][2] < SOLYARKA_KIRIM_MIN_SM):
+            i += 1
+            continue
+        eng_past = min(seriya[k][1] for k in range(i, b))
+        a = max(k for k in range(i, b) if seriya[k][1] <= eng_past + 5)
+        keyin = [s[1] for s in seriya[b:] if s[0] - seriya[b][0] <= SOLYARKA_KIRIM_OYNA_S]
+        oldin = [s[1] for s in seriya[:a + 1] if seriya[a][0] - s[0] <= SOLYARKA_KIRIM_OYNA_S]
+        if _median(keyin) - _median(oldin) < SOLYARKA_KIRIM_MIN_L * 0.8:
+            i += 1              # ko'tarilish saqlanib qolmadi yoki faqat pasayishning qaytishi
+            continue
+        if out and seriya[a][0] - seriya[out[-1][1]][0] <= 2 * SOLYARKA_BOLAK_S:
+            out[-1] = (out[-1][0], b)       # bitta quyishning davomi
         else:
-            base_t = t
-    if faol:
-        yop(faol, davom=faol["tinch"] < 2)
+            out.append((a, b))
+        i = b
     return out
 
 
-SOLYARKA_KIRIM_MIN_L = 20.0  # kirim (to'ldirish) kamida shuncha; undan kichigi datchik shovqini/harorat siljishi
-SOLYARKA_JUFT_L = 6.0        # shundan kichik va 30 daq ichida teskari hodisa bilan juft bo'lsa - shovqin
-SOLYARKA_JUFT_S = 1800
-SOLYARKA_QAYTISH_ULUSH = 0.2  # chiqimdan keyin shu ulushgacha ko'tarilish - to'lqin qaytishi, kirim emas
+def solyarka_voqealar_hisobla(seriya, min_l=SOLYARKA_HODISA_MIN_L, oraliq_s=SOLYARKA_ORALIQ_S):
+    """seriya = [(ts, litr, sath_sm)] vaqt bo'yicha tartiblangan.
+    Qaytaradi [{tur, t0, t1, l0, l1, litr, oraliq, davom}]. Quyishlar orasida daraja faqat pasayadi,
+    shuning uchun boshlang'ich qoldiq + kirim - chiqim = oxirgi qoldiq."""
+    n = len(seriya)
+    if n < 2:
+        return []
+    ts = [s[0] for s in seriya]
+    kirimlar = solyarka_kirimlar(seriya)
+    daraja = [None] * n
+    bosh = 0
+    qismlar = []
+    for a, b in kirimlar + [(n - 1, n)]:
+        qismlar.append((bosh, a))
+        daraja[bosh:a + 1] = _kamayuvchi([s[1] for s in seriya[bosh:a + 1]])
+        bosh = b
+
+    def hodisa(tur, a, b, oraliq):
+        return {"tur": tur, "t0": ts[a], "t1": ts[b], "l0": daraja[a], "l1": daraja[b],
+                "litr": abs(daraja[b] - daraja[a]), "oraliq": oraliq, "davom": b >= n - 2}
+
+    out = [hodisa("kirim", a, b, any(ts[k + 1] - ts[k] > oraliq_s for k in range(a, b))) for a, b in kirimlar]
+    for x, y in qismlar:
+        faol = None             # [a, b, oraliq]
+        for k in range(x, y):
+            if daraja[k] - daraja[k + 1] <= 0:
+                continue
+            uzilish = ts[k + 1] - ts[k] > oraliq_s
+            if faol and not uzilish and not faol[2] and ts[k] - ts[faol[1]] <= SOLYARKA_BOLAK_S:
+                faol[1] = k + 1
+                continue
+            if faol:
+                out.append(hodisa("chiqim", *faol))
+            faol = [k, k + 1, uzilish]
+        if faol:
+            out.append(hodisa("chiqim", *faol))
+    return sorted((v for v in out if v["litr"] >= min_l), key=lambda v: (v["t0"], v["t1"]))
 
 
-def solyarka_shovqin_ol(voqealar, kirim_min_l=SOLYARKA_KIRIM_MIN_L):
-    """1 mm li tebranish (2-3 litr) chiqim+kirim juftligi bo'lib qolmasin, kichik "kirim" ham bo'lmasin."""
-    ochir = set()
-    for i in range(len(voqealar) - 1):
-        a, b = voqealar[i], voqealar[i + 1]
-        if (a["tur"] != b["tur"] and a["litr"] <= SOLYARKA_JUFT_L and b["litr"] <= SOLYARKA_JUFT_L
-                and b["t0"] - a["t1"] <= SOLYARKA_JUFT_S):
-            ochir.update((i, i + 1))
-    natija = []
-    for i, v in enumerate(voqealar):
-        if i in ochir:
+def solyarka_seriya(rows, olcham):
+    """[(ts, masofa)] dan 5 daqiqalik [(ts, litr, sath_sm)]. Tubdan uzoq o'qish (0 litr) odatda datchik
+    xatosi (yoqilganda, uzilishda) - tashlanadi; bochka rostdan bo'shagan bo'lsa - saqlanadi."""
+    bolak = {}
+    for t, m in rows:
+        bolak.setdefault(t // SOLYARKA_BOLAK_S * SOLYARKA_BOLAK_S, []).append(m)
+    bosh_sm = olcham[0] + SOLYARKA_BOSH_ZAXIRA_SM if len(olcham) >= 8 else 0
+    out = []
+    nollar = []                 # hali qaror qilinmagan ketma-ket "0 litr" lar
+
+    def rostdan_bosh(keyingi):
+        uzoq = len(nollar) * SOLYARKA_BOLAK_S >= SOLYARKA_ORALIQ_S
+        if not out:             # oyna bo'sh bochkadan boshlangan
+            return uzoq
+        oldingi = out[-1][1]
+        if oldingi <= SOLYARKA_BOSHGA_YAQIN_L:
+            return True
+        # Datchik xatosidan keyin daraja o'z joyiga qaytadi, bo'shagan bochka esa to'ldiriladi
+        if keyingi is None:
+            return uzoq and oldingi <= SOLYARKA_BOSHGA_YAQIN_L * 4
+        return uzoq and keyingi - oldingi >= SOLYARKA_KIRIM_MIN_L
+
+    for k in sorted(bolak):
+        m = _median(bolak[k])
+        sath, l = solyarka_litr(m, olcham, qadam=None)
+        if l <= 0.5 and m > bosh_sm:
+            nollar.append((k, l, sath))
             continue
-        v = dict(v)
-        # Nasos to'xtagach suyuqlik to'lqini sathni biroz ko'taradi: chiqimdan keyingi kichik "kirim" - qaytish,
-        # u chiqimdan ayriladi (haqiqiy sarf sof farq).
-        oldingi = natija[-1] if natija else None
-        if (v["tur"] == "kirim" and oldingi and oldingi["tur"] == "chiqim"
-                and v["t0"] - oldingi["t1"] <= SOLYARKA_JUFT_S and v["litr"] <= SOLYARKA_QAYTISH_ULUSH * oldingi["litr"]):
-            oldingi["litr"] -= v["litr"]
-            oldingi["l1"] += v["litr"]
-            continue
-        if v["tur"] == "kirim" and v["litr"] < kirim_min_l:
-            continue
-        natija.append(v)
-    return natija
+        if nollar and rostdan_bosh(l):
+            out += nollar
+        nollar = []
+        out.append((k, l, sath))
+    if nollar and rostdan_bosh(None):
+        out += nollar
+    tekis_l = _median3([s[1] for s in out])
+    tekis_sm = _median3([s[2] for s in out])
+    return [(s[0], l, sm) for s, l, sm in zip(out, tekis_l, tekis_sm)]
 
 
 def solyarka_voqealar_json(conn, device, kun=7, min_l=SOLYARKA_HODISA_MIN_L, hozir=None):
@@ -750,24 +790,7 @@ def solyarka_voqealar_json(conn, device, kun=7, min_l=SOLYARKA_HODISA_MIN_L, hoz
         rows = conn.execute(
             "SELECT ts, masofa FROM solyarka WHERE device = ? AND ts >= ? AND masofa IS NOT NULL "
             "ORDER BY ts", (device, hozir - kun * 86400)).fetchall()
-    olcham = solyarka_olcham(conn, device)
-    bolak = {}
-    for t, m in rows:
-        bolak.setdefault(t // SOLYARKA_BOLAK_S * SOLYARKA_BOLAK_S, []).append(m)
-    kalitlar = sorted(bolak)
-    # litr <= 0: datchik bochka tubidan tashqari masofa o'qigan (yoqilganda, uzilishda) - bu bo'sh bochka emas, o'tkazib yuboramiz
-    # Oval bochkada tub o'lchovda tasdiqlangan: tubga yaqin masofa = rostdan bo'sh bochka, uni saqlaymiz
-    # (aks holda bo'sh bochkaga quyilgan miqdor kam chiqadi)
-    bosh_sm = olcham[0] + SOLYARKA_BOSH_ZAXIRA_SM if len(olcham) >= 8 else 0
-    juft = []
-    for k in kalitlar:
-        m = _median(bolak[k])
-        l = solyarka_litr(m, olcham, qadam=None)[1]
-        if l > 0.5 or m <= bosh_sm:
-            juft.append((k, l))
-    kalitlar = [k for k, _ in juft]
-    litrlar = _median3([l for _, l in juft])
-    voqealar = solyarka_shovqin_ol(solyarka_voqealar_hisobla(list(zip(kalitlar, litrlar)), min_l))
+    voqealar = solyarka_voqealar_hisobla(solyarka_seriya(rows, solyarka_olcham(conn, device)), min_l)
 
     def vaqt(ts):
         return time.strftime("%Y-%m-%d %H:%M", time.gmtime(ts + UZ_OFFSET))

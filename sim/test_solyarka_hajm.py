@@ -73,6 +73,57 @@ class SolyarkaHajm(unittest.TestCase):
         hozir = self.yoz([140.0] * 60 + [300.0] * 20 + [140.0] * 60)
         self.assertEqual(logger.solyarka_voqealar_json(self.c, "solyarka3", hozir=hozir)["voqealar"], [])
 
+    def hodisalar(self, seriya, device="solyarka3", cfg=CFG_ESKI):
+        self.olcham(cfg, device)
+        hozir = self.yoz(seriya)
+        self.c.execute("UPDATE solyarka SET device = ?", (device,))
+        v = logger.solyarka_voqealar_json(self.c, device, hozir=hozir)["voqealar"][::-1]
+        return [(x["tur"], x["litr"]) for x in v], v
+
+    def test_pasayib_qaytish_kirim_emas(self):
+        # 28.12.2026: 766 -> 680 -> 757 L
+        h, _ = self.hodisalar([141.9] * 60 + [143.9] * 30 + [142.1] * 90)
+        self.assertEqual([x for x in h if x[0] == "kirim"], [])
+        self.assertLess(sum(x[1] for x in h), 30)
+
+    def test_haqiqiy_chiqim_saqlanadi(self):
+        h, _ = self.hodisalar([130.0] * 60 + [130 + i / 6 for i in range(60)] + [140.0] * 60)
+        self.assertEqual([x[0] for x in h], ["chiqim"])
+        o = logger.solyarka_olcham(self.c, "solyarka3")
+        kutilgan = logger.solyarka_litr(130, o, qadam=None)[1] - logger.solyarka_litr(140, o, qadam=None)[1]
+        self.assertAlmostEqual(h[0][1], kutilgan, delta=5)
+
+    def test_bosh_bochkaga_quyish(self):
+        # solyarka1 26.12.2026: 63 L dan keyin 11 soat tubdan pastni o'qigan, keyin 2300 L quyilgan
+        h, v = self.hodisalar([212.7] * 60 + [216.5] * 660 + [216.5 - 85.5 * i / 20 for i in range(1, 21)]
+                              + [131.0] * 60, "solyarka1", "CFG|215.0|27.42|5895.0")
+        kirim = [x[1] for x in h if x[0] == "kirim"]
+        self.assertEqual(len(kirim), 1, h)
+        self.assertAlmostEqual(kirim[0], 84 * 27.42, delta=30)
+
+    def test_oyna_bosh_bochkadan_boshlansa(self):
+        h, _ = self.hodisalar([216.5] * 120 + [131.0] * 60, "solyarka1", "CFG|215.0|27.42|5895.0")
+        self.assertEqual([x[0] for x in h], ["kirim"])
+
+    def test_tez_boshagan_bochka(self):
+        h, _ = self.hodisalar([204.0] * 60 + [204 + 11.5 * i / 8 for i in range(1, 9)] + [216.0] * 180
+                              + [161.0] * 60, "solyarka1", "CFG|215.0|27.42|5895.0")
+        self.assertEqual([x[0] for x in h], ["chiqim", "kirim"])
+        self.assertAlmostEqual(h[0][1], 11 * 27.42, delta=10)
+        self.assertAlmostEqual(h[1][1], 54 * 27.42, delta=10)
+
+    def test_yoqilgandagi_xato_oqish(self):
+        for boshi in ([], [60.0] * 60):
+            self.setUp()
+            h, _ = self.hodisalar(boshi + [300.0] * 15 + [60.0] * 60, "solyarka1", "CFG|215.0|27.42|5895.0")
+            self.assertEqual(h, [])
+
+    def test_uzilish_paytida_quyish(self):
+        self.olcham()
+        hozir = self.yoz([150.0] * 60 + [None] * 120 + [110.0] * 60)
+        v = logger.solyarka_voqealar_json(self.c, "solyarka3", hozir=hozir)["voqealar"]
+        self.assertEqual([(x["tur"], x["oraliq"]) for x in v], [("kirim", True)])
+
     def test_sayt_javobi(self):
         self.olcham()
         j = logger.solyarka_json(self.c, "solyarka3", hozir=self.yoz([147.9] * 30))
