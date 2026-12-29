@@ -112,6 +112,11 @@ class SolyarkaHajm(unittest.TestCase):
         self.assertAlmostEqual(h[0][1], 11 * 27.42, delta=10)
         self.assertAlmostEqual(h[1][1], 54 * 27.42, delta=10)
 
+    def test_datchik_ornatilishi_kirim_emas(self):
+        # solyarka3 14-15.12.2026: datchik uyda sinalgan, keyin bochkaga qo'yilgan
+        h, _ = self.hodisalar([255.0] * 120 + [None] * 900 + [83.1] * 60)
+        self.assertEqual(h, [])
+
     def test_yoqilgandagi_xato_oqish(self):
         for boshi in ([], [60.0] * 60):
             self.setUp()

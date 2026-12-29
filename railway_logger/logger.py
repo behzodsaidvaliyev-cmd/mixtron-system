@@ -755,10 +755,10 @@ def solyarka_seriya(rows, olcham):
     out = []
     nollar = []                 # hali qaror qilinmagan ketma-ket "0 litr" lar
 
-    def rostdan_bosh(keyingi):
+    def rostdan_bosh(keyingi, keyingi_t=None):
         uzoq = len(nollar) * SOLYARKA_BOLAK_S >= SOLYARKA_ORALIQ_S
-        if not out:             # oyna bo'sh bochkadan boshlangan
-            return uzoq
+        if not out:             # oyna bo'sh bochkadan boshlangan; uzilishdan oldingisi - datchik hali o'rnatilmagan
+            return uzoq and keyingi_t is not None and keyingi_t - nollar[-1][0] <= SOLYARKA_ORALIQ_S
         oldingi = out[-1][1]
         if oldingi <= SOLYARKA_BOSHGA_YAQIN_L:
             return True
@@ -773,7 +773,7 @@ def solyarka_seriya(rows, olcham):
         if l <= 0.5 and m > bosh_sm:
             nollar.append((k, l, sath))
             continue
-        if nollar and rostdan_bosh(l):
+        if nollar and rostdan_bosh(l, k):
             out += nollar
         nollar = []
         out.append((k, l, sath))
