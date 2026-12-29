@@ -480,6 +480,18 @@ def on_message(client, userdata, msg):
 SOLYARKA_SENSOR_SM = float(os.environ.get("SOLYARKA_SENSOR_SM", "200"))   # sensordan bochka tubigacha
 SOLYARKA_LITR_SM = float(os.environ.get("SOLYARKA_LITR_SM", "28.65"))     # 1 sm sath = shuncha litr
 SOLYARKA_SIGIM = float(os.environ.get("SOLYARKA_SIGIM", "5730"))          # to'liq bochka, litr
+# Kesimi OVAL yotiq bochkalar. Plata faqat dumaloq kesimni biladi va CFG da
+# "eski" o'lchamlarni yuboradi; plataga tegmaslik uchun ular shu yerda almashtiriladi.
+# Plata boshqa o'lcham yuborsa (telefon sahifasidan o'zgartirilsa) - platanikiga ishoniladi.
+# solyarka3: tub 166 sm, 21.12.2026 da quyilgan ~2200 L bilan tasdiqlangan (hisob: 2201 L).
+SOLYARKA_OVAL = {
+    "solyarka3": {
+        "eski": (237.0, 190.0, 360.0),      # platadagi sensor_sm, diametr_sm, uzunlik_sm
+        "sensor_sm": 166.0, "balandlik_sm": 179.33, "eni_sm": 190.0, "uzunlik_sm": 355.0, "sigim": 9500.0,
+    },
+}
+SOLYARKA_BOSH_ZAXIRA_SM = 3.0  # tubdan shuncha uzoq o'qish ham "bo'sh" deb qabul qilinadi
+SOLYARKA_OLIK_ZONA_SM = 3.0  # A02YYUW bundan yaqinni o'lchamaydi
 SOLYARKA_QADAM_L = 10        # saytda shu qadamga yaxlitlanadi - har daqiqa "sakramasin"
 SOLYARKA_OYNA_S = 300        # oxirgi shuncha vaqt o'lchovlari medianasi ko'rsatiladi
 SOLYARKA_JIM_S = 900         # shuncha vaqt o'lchov kelmasa - "aloqa yo'q"
@@ -538,11 +550,16 @@ def solyarka_sozlama_saqla(conn, device, line):
 
 
 def solyarka_olcham(conn, device):
-    """(sensor_sm, litr_sm, sigim, manba, shakl, diametr_sm, uzunlik_sm)."""
+    """(sensor_sm, litr_sm, sigim, manba, shakl, diametr_sm, uzunlik_sm[, eni_sm]).
+    Oval bochkada diametr_sm = balandligi, eni_sm = kesim eni."""
     with db_lock:
         r = conn.execute("SELECT sensor_sm, litr_sm, sigim, shakl, diametr_sm, uzunlik_sm "
                          "FROM solyarka_sozlama WHERE device = ?", (device,)).fetchone()
     if r:
+        v = SOLYARKA_OVAL.get(device)
+        if v and r[3] == "yotiq" and (r[0], r[4], r[5]) == v["eski"]:
+            return (v["sensor_sm"], r[1], v["sigim"], "server", "yotiq",
+                    v["balandlik_sm"], v["uzunlik_sm"], v["eni_sm"])
         return r[0], r[1], r[2], "qurilma", r[3] or "tik", r[4], r[5]
     return SOLYARKA_SENSOR_SM, SOLYARKA_LITR_SM, SOLYARKA_SIGIM, "railway", "tik", None, None
 
@@ -553,14 +570,15 @@ def _median(qiymatlar):
     return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
 
 
-def yotiq_hajm_l(D, L, h):
-    """Yotiq silindr: D diametr, L uzunlik, h suyuqlik balandligi (sm) -> litr."""
+def yotiq_hajm_l(D, L, h, eni=None):
+    """Yotiq silindr: D kesim balandligi (diametr), L uzunlik, h suyuqlik balandligi (sm) -> litr.
+    Oval kesim = eniga eni/D marta cho'zilgan doira, hajm ham shuncha marta o'zgaradi."""
     r = D / 2.0
     if h <= 0:
         return 0.0
     h = min(h, D)
     seg = r * r * math.acos((r - h) / r) - (r - h) * math.sqrt(max(0.0, 2 * r * h - h * h))
-    return seg * L / 1000.0
+    return seg * L / 1000.0 * ((eni / D) if eni else 1.0)
 
 
 def solyarka_litr(masofa, olcham=None, qadam=SOLYARKA_QADAM_L):
@@ -570,8 +588,11 @@ def solyarka_litr(masofa, olcham=None, qadam=SOLYARKA_QADAM_L):
     o = olcham or (SOLYARKA_SENSOR_SM, SOLYARKA_LITR_SM, SOLYARKA_SIGIM)
     sensor, lpcm, sigim = o[:3]
     if len(o) >= 7 and o[4] == "yotiq" and o[5] and o[6]:
+        eni = o[7] if len(o) >= 8 else None
+        if eni:
+            masofa = max(masofa, SOLYARKA_OLIK_ZONA_SM)
         sath = max(0.0, min(sensor - masofa, o[5]))
-        litr = yotiq_hajm_l(o[5], o[6], sath)
+        litr = yotiq_hajm_l(o[5], o[6], sath, eni)
     else:
         sath = max(0.0, min(sensor - masofa, sigim / lpcm))
         litr = sath * lpcm
@@ -735,8 +756,15 @@ def solyarka_voqealar_json(conn, device, kun=7, min_l=SOLYARKA_HODISA_MIN_L, hoz
         bolak.setdefault(t // SOLYARKA_BOLAK_S * SOLYARKA_BOLAK_S, []).append(m)
     kalitlar = sorted(bolak)
     # litr <= 0: datchik bochka tubidan tashqari masofa o'qigan (yoqilganda, uzilishda) - bu bo'sh bochka emas, o'tkazib yuboramiz
-    juft = [(k, solyarka_litr(_median(bolak[k]), olcham, qadam=None)[1]) for k in kalitlar]
-    juft = [(k, l) for k, l in juft if l > 0.5]
+    # Oval bochkada tub o'lchovda tasdiqlangan: tubga yaqin masofa = rostdan bo'sh bochka, uni saqlaymiz
+    # (aks holda bo'sh bochkaga quyilgan miqdor kam chiqadi)
+    bosh_sm = olcham[0] + SOLYARKA_BOSH_ZAXIRA_SM if len(olcham) >= 8 else 0
+    juft = []
+    for k in kalitlar:
+        m = _median(bolak[k])
+        l = solyarka_litr(m, olcham, qadam=None)[1]
+        if l > 0.5 or m <= bosh_sm:
+            juft.append((k, l))
     kalitlar = [k for k, _ in juft]
     litrlar = _median3([l for _, l in juft])
     voqealar = solyarka_shovqin_ol(solyarka_voqealar_hisobla(list(zip(kalitlar, litrlar)), min_l))
