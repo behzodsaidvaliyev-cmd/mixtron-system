@@ -486,7 +486,8 @@ SOLYARKA_SIGIM = float(os.environ.get("SOLYARKA_SIGIM", "5730"))          # to'l
 # solyarka3: tub 166 sm, 21.12.2026 da quyilgan ~2200 L bilan tasdiqlangan (hisob: 2201 L).
 SOLYARKA_OVAL = {
     "solyarka3": {
-        "eski": (237.0, 190.0, 360.0),      # platadagi sensor_sm, diametr_sm, uzunlik_sm
+        # platadagi sensor_sm, diametr_sm, uzunlik_sm: eskisi va SET_CFG bilan tub to'g'rilangani
+        "eski": ((237.0, 190.0, 360.0), (166.0, 190.0, 360.0)),
         "sensor_sm": 166.0, "balandlik_sm": 179.33, "eni_sm": 190.0, "uzunlik_sm": 355.0, "sigim": 9500.0,
     },
 }
@@ -557,7 +558,7 @@ def solyarka_olcham(conn, device):
                          "FROM solyarka_sozlama WHERE device = ?", (device,)).fetchone()
     if r:
         v = SOLYARKA_OVAL.get(device)
-        if v and r[3] == "yotiq" and (r[0], r[4], r[5]) == v["eski"]:
+        if v and r[3] == "yotiq" and (r[0], r[4], r[5]) in v["eski"]:
             return (v["sensor_sm"], r[1], v["sigim"], "server", "yotiq",
                     v["balandlik_sm"], v["uzunlik_sm"], v["eni_sm"])
         return r[0], r[1], r[2], "qurilma", r[3] or "tik", r[4], r[5]

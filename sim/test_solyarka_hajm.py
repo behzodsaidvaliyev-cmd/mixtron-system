@@ -33,6 +33,14 @@ class SolyarkaHajm(unittest.TestCase):
         for masofa, litr in JADVAL.items():
             self.assertAlmostEqual(logger.solyarka_litr(masofa, o, qadam=None)[1], litr, delta=2)
 
+    def test_platada_tub_togrilangach(self):
+        eski = self.olcham()
+        yangi = self.olcham("CFG|166.0|53.72|9500.0|yotiq|190.0|360.0")
+        self.assertEqual(eski, yangi)       # sayt hisobi o'zgarmaydi
+        for m in range(50, 167):            # telefon sahifasi (dumaloq formula) saytga yaqin
+            self.assertAlmostEqual(logger.yotiq_hajm_l(190, 360, 166 - m),
+                                   logger.solyarka_litr(m, yangi, qadam=None)[1], delta=35)
+
     def test_chegaralar(self):
         o = self.olcham()
         self.assertEqual(logger.solyarka_litr(200, o), (0.0, 0))
