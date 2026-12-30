@@ -646,6 +646,8 @@ def solyarka_json(conn, device, soat=24, hozir=None):
 
 SOLYARKA_BOLAK_S = 300       # hodisalar uchun o'lchovlar 5 daqiqalik medianaga yig'iladi
 SOLYARKA_HODISA_MIN_L = 1.0  # shundan kichik o'zgarish kirim/chiqim hisoblanmaydi
+# Datchik qadami 0,1 sm (4-7 litr): bundan kichik chiqim ro'yxatda ko'rsatilmaydi, lekin jamida qoladi
+SOLYARKA_ROYXAT_MIN_L = 10.0
 SOLYARKA_ORALIQ_S = 1800     # bundan uzun o'lchovsiz oraliq - o'zgarish vaqti noaniq
 
 
@@ -798,7 +800,8 @@ def solyarka_voqealar_json(conn, device, kun=7, min_l=SOLYARKA_HODISA_MIN_L, hoz
 
     royxat = [{"tur": v["tur"], "boshlanish": vaqt(v["t0"]), "tugash": vaqt(v["t1"]),
                "litr": round(v["litr"], 1), "oldin": round(v["l0"]), "keyin": round(v["l1"]),
-               "oraliq": v["oraliq"], "davom": v["davom"]} for v in voqealar]
+               "oraliq": v["oraliq"], "davom": v["davom"]} for v in voqealar
+              if v["tur"] == "kirim" or v["litr"] >= SOLYARKA_ROYXAT_MIN_L]
     royxat.reverse()          # yangisi birinchi
     return {
         "qurilma": device, "kun": kun, "min_l": min_l, "voqealar": royxat,

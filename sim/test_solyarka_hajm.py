@@ -137,6 +137,27 @@ class SolyarkaHajm(unittest.TestCase):
         v = logger.solyarka_voqealar_json(self.c, "solyarka3", hozir=hozir)["voqealar"]
         self.assertEqual([(x["tur"], x["oraliq"]) for x in v], [("kirim", True)])
 
+    def test_mayda_siljish_royxatda_yoq_jamida_bor(self):
+        # 30.12.2026 14:16: 146.7 -> 146.8 sm (4 L) saytda "chiqim 1,2 litr" bo'lib chiqqan
+        self.olcham()
+        hozir = self.yoz([146.7] * 60 + [146.8] * 60)
+        v = logger.solyarka_voqealar_json(self.c, "solyarka3", hozir=hozir)
+        self.assertEqual(v["voqealar"], [])
+        self.assertAlmostEqual(v["jami_chiqim"], 4.2, delta=0.3)
+
+    def test_bitta_kanistr_korinadi(self):
+        for boshi in (146.7, 120.0, 85.0):
+            self.setUp()
+            self.olcham()
+            o = logger.solyarka_olcham(self.c, "solyarka3")
+            litr = lambda m: logger.solyarka_litr(m, o, qadam=None)[1]
+            oxiri = boshi
+            while litr(boshi) - litr(oxiri) < 17:      # 20 litr, 0,1 sm yaxlitlash bilan
+                oxiri = round(oxiri + 0.1, 1)
+            hozir = self.yoz([boshi] * 60 + [oxiri] * 60)
+            v = logger.solyarka_voqealar_json(self.c, "solyarka3", hozir=hozir)["voqealar"]
+            self.assertEqual([x["tur"] for x in v], ["chiqim"], boshi)
+
     def test_sayt_javobi(self):
         self.olcham()
         j = logger.solyarka_json(self.c, "solyarka3", hozir=self.yoz([147.9] * 30))
